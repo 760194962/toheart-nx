@@ -19,7 +19,7 @@ messages with the original layout, typing speed and wait icons, both kinds of ch
 | Choices (normal and place selection) | done (look approximate) |
 | Screen transitions (33 effects) | instant for now |
 | Calendar / clock animations | not yet (only the date/time variables change) |
-| CD music, sound effects | not yet |
+| CD music (mp3 rips), sound effects | done |
 | Right-click menu, save/load, title screen, album | not yet |
 
 ## Testing v0.1
@@ -31,8 +31,11 @@ Every push to `main` is built by GitHub Actions and published to the
 **PC (Windows):** put `toheart-nx.exe` and `SDL2.dll` in the ToHeart folder (next to
 `LVNS3DAT.PAK` and `LVNS3SCN.PAK`) and run it, or run `toheart-nx.exe <ToHeart folder>`.
 
-**Switch (Atmosphère + hbmenu):** copy `toheart-nx.nro`, `LVNS3DAT.PAK` and `LVNS3SCN.PAK`
-to `sdmc:/switch/toheart/`. Launch hbmenu from a game title (hold R) rather than the album.
+**Music:** the CD tracks as `music/Track02.mp3` … `music/Track35.mp3` next to the PAKs
+(the same files the `_inmm` setup uses; CBR, padded with ~2.5 s of silence).
+
+**Switch (Atmosphère + hbmenu):** copy `toheart-nx.nro`, `LVNS3DAT.PAK`, `LVNS3SCN.PAK`
+and the `music` folder to `sdmc:/switch/toheart/`. Launch hbmenu from a game title (hold R) rather than the album.
 
 | Action | Switch | PC |
 |---|---|---|
@@ -57,3 +60,5 @@ Test without a window: `toheart-nx <dir> --shot out.bmp <presses>` (choices take
 - `tools/` — Python tools: `leafpack.py` (unpack/repack, byte-identical), `lf2.py` (→ PNG),
   `p16.py` (→ WAV), `scn.py` (blocks/entries), `scndis.py` (bytecode lengths)
 - `docs/scn.md` — bytecode and message format notes
+
+`src/third_party/dr_mp3.h` is dr_mp3 by David Reid (public domain / MIT-0).

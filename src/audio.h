@@ -1,0 +1,23 @@
+#ifndef TH_AUDIO_H
+#define TH_AUDIO_H
+#include <stdint.h>
+#include <stddef.h>
+
+/* CD music from <dir>/music/TrackNN.mp3 (the files made for _inmm), and the
+ * single sound-effect buffer (TH_VDxx.P16, 22050 Hz mono 16-bit). */
+int  audio_init(const char *data_dir);
+void audio_quit(void);
+
+int  audio_music_play(int track, int loop);   /* 0 = ok */
+void audio_music_stop(void);
+void audio_music_fadeout(int ms);             /* then stops */
+int  audio_music_track(void);                 /* -1 = none */
+int  audio_music_remaining_ms(void);          /* until the end; -1 when looping or stopped */
+
+void audio_se_load(const int16_t *pcm, size_t samples);   /* copies */
+void audio_se_unload(void);
+void audio_se_play(int loops, int fadein_ms);             /* loops 0 = endless */
+void audio_se_fadeout(int ms);
+int  audio_se_remaining_ms(void);             /* -1 when endless or stopped */
+
+#endif

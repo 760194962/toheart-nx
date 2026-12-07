@@ -12,6 +12,7 @@
 #include "formats.h"
 #include "text.h"
 #include "vm.h"
+#include "audio.h"
 
 #ifdef __SWITCH__
 #include <switch.h>
@@ -268,7 +269,10 @@ static int enqueue(int kind, int to, int dur, int op, int n) {
 
 static void show_back(void) { memcpy(screen, back, sizeof screen); }
 
+static int queued_track;                              /* 87: play at the next scene change */
+
 static void scene_load(int op, int n) {               /* BD/BE/BF/C0 load part */
+    if (queued_track) { audio_music_play(queued_track, 1); queued_track = 0; }
     if (op == 0xBD) h_bg(n);
     else if (op == 0xBE) h_cg('V', n);
     else h_cg('H', n);
@@ -327,7 +331,36 @@ static int cmd(void *ctx, int op, const uint8_t *a) {
     case 0x78: if (disp == D_NORMAL) return 0; return enqueue(ST_ANIM, D_NORMAL, FADE_MS(a[0]), 0, 0);
     case 0x79: if (disp != D_DIM) return 0; return enqueue(ST_ANIM, D_NORMAL, 300, 0, 0);          /* 0x40EFA0 */
     case 0x7A: if (disp != D_NORMAL && disp != D_WHITE) return 0; return enqueue(ST_ANIM, D_DIM, 300, 0, 0); /* 0x40ED00 */
-    case 0x80: case 0x88: snprintf(last_trace, sizeof last_trace, "CD track %d", a[0]); return 0;
+    /* CD music (0x401230 and friends); current track = 0x434D42 */
+    case 0x80: case 0x88:
+        if (a[0] == audio_music_track()) return 0;
+        audio_music_stop();
+        if (audio_music_play(a[0], op == 0x80) != 0) snprintf(last_trace, sizeof last_trace, "no music Track%02d", a[0]);
+        return 0;
+    case 0x81: return 0;                               /* 0x401510: mark for fade-out */
+    case 0x82: audio_music_stop(); return 0;           /* 0x401490 */
+    case 0x85:                                         /* 0x401520: 32 volume steps of ~30 ms, then stop */
+        if (audio_music_track() < 0) return 0;
+        audio_music_fadeout(1000); return 1000;
+    case 0x86: {                                       /* 0x401610: wait for the track to end */
+        int ms = audio_music_remaining_ms();
+        return ms > 0 ? ms : 0;
+    }
+    case 0x87: queued_track = a[0] == audio_music_track() ? 0 : a[0]; return 0;
+    /* sound effect buffer (0x401A20 ...) */
+    case 0xA0: {
+        char name[20];
+        snprintf(name, sizeof name, "TH_VD%02d.P16", a[0]);
+        size_t len;
+        uint8_t *d = pak_read_name(&dat, name, &len);
+        if (d) { audio_se_load((const int16_t *)d, len / 2); free(d); }
+        return 0;
+    }
+    case 0xA1: audio_se_unload(); return 0;
+    case 0xA2: audio_se_play(a[0], 0); return 0;                 /* loops (0 = endless) */
+    case 0xA7: audio_se_play(a[0], a[1] * 20); return 0;         /* with a fade-in */
+    case 0xA3: { int ms = audio_se_remaining_ms(); return ms > 2000 ? 2000 : ms > 0 ? ms : 0; }
+    case 0xA6: case 0xA8: audio_se_fadeout(1000); return 1000;
     case 0xB7: return a[0] * 10;                       /* wait n*10 ms (0x403FA0) */
     case 0xBD: case 0xBE: case 0xBF: case 0xC0: {      /* scene change with transitions (0x412C42) */
         int n = a[0], out = a[1], in = a[2], ms = 0;
@@ -584,6 +617,7 @@ int main(int argc, char **argv) {
 #endif
 #endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER) != 0) fatal(SDL_GetError());
+    if (audio_init(dir) != 0) snprintf(last_trace, sizeof last_trace, "no audio");
 #ifdef __SWITCH__
     SDL_Window *win = SDL_CreateWindow("toheart-nx", 0, 0, 1280, 720, 0);
 #else
@@ -682,6 +716,7 @@ int main(int argc, char **argv) {
     }
 
     SDL_DestroyTexture(tex); SDL_DestroyRenderer(ren); SDL_DestroyWindow(win); SDL_Quit();
+    audio_quit();
     vm_free(&vm);
     return 0;
 }
