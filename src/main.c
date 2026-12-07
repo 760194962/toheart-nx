@@ -354,8 +354,15 @@ static int out_effect(int n) {
 
 static int queued_track;                              /* 87: play at the next scene change */
 
+/* script music number -> CD track: table at 0x428540, plus 1 for the data track
+ * (0x4012E6). Entries 27-33 are reordered on the disc. */
+static const uint8_t CD_MAP[40] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
+    20, 21, 22, 23, 24, 25, 26, 29, 30, 31, 32, 33, 27, 28, 0, 0, 64, 76, 67, 0};
+static int cd_track(int n) { return (n < 40 ? CD_MAP[n] : n) + 1; }
+static int cur_music = -1;                            /* script number, 0x434D42 */
+
 static void scene_load(int op, int n) {               /* BD/BE/BF/C0 load part */
-    if (queued_track) { audio_music_play(queued_track, 1); queued_track = 0; }
+    if (queued_track) { audio_music_play(cd_track(queued_track), 1); cur_music = queued_track; queued_track = 0; }
     if (op == 0xBD) h_bg(n);
     else if (op == 0xBE) h_cg('V', n);
     else h_cg('H', n);
@@ -430,12 +437,13 @@ static int cmd(void *ctx, int op, const uint8_t *a) {
     case 0x7A: if (disp != D_NORMAL && disp != D_WHITE) return 0; return enqueue(ST_ANIM, D_DIM, 300, 0, 0); /* 0x40ED00 */
     /* CD music (0x401230 and friends); current track = 0x434D42 */
     case 0x80: case 0x88:
-        if (a[0] == audio_music_track()) return 0;
+        if (a[0] == cur_music && audio_music_track() >= 0) return 0;
         audio_music_stop();
-        if (audio_music_play(a[0], op == 0x80) != 0) snprintf(last_trace, sizeof last_trace, "no music Track%02d", a[0]);
+        cur_music = a[0];
+        if (audio_music_play(cd_track(a[0]), op == 0x80) != 0) snprintf(last_trace, sizeof last_trace, "no music Track%02d", cd_track(a[0]));
         return 0;
     case 0x81: return 0;                               /* 0x401510: mark for fade-out */
-    case 0x82: audio_music_stop(); return 0;           /* 0x401490 */
+    case 0x82: audio_music_stop(); cur_music = -1; return 0;   /* 0x401490 */
     case 0x85:                                         /* 0x401520: 32 volume steps of ~30 ms, then stop */
         if (audio_music_track() < 0) return 0;
         audio_music_fadeout(1000); return 1000;
@@ -443,7 +451,7 @@ static int cmd(void *ctx, int op, const uint8_t *a) {
         int ms = audio_music_remaining_ms();
         return ms > 0 ? ms : 0;
     }
-    case 0x87: queued_track = a[0] == audio_music_track() ? 0 : a[0]; return 0;
+    case 0x87: queued_track = a[0] == cur_music ? 0 : a[0]; return 0;
     /* sound effect buffer (0x401A20 ...) */
     case 0xA0: {
         char name[20];
