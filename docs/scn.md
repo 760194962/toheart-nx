@@ -24,21 +24,40 @@ checked by linear disassembly of every entry of all 993 scripts:
 do not are in `00F1`–`00F3` (demo/promo leftovers), which use sub-commands
 `0x14`–`0x17` of opcode `21` that this EXE does not have.
 
+Variables: 256 bytes at `0x434D60`. Relative jumps are counted from the end of
+the instruction (signed byte). The interpreter position is the u16 at `0x434D3E`.
+The main loop (`0x406726`) calls the interpreter (`0x40CA90`) again and again
+until the flag `0x43C64A` is set.
+
 | Op | Args | Meaning |
 |---|---|---|
-| `20` | 0 | stop the interpreter loop [verified] |
-| `21` | 1+ | sub-command via `0x401D30`: `00` stop, `01`/`02` 3 bytes (drawing), `03` 0 bytes, `04`–`07` none (default), `08` u32 milliseconds wait [verified] |
-| `22` | 1 | call entry n of this script and come back [verified] |
+| `20` | 0 | leave this interpreter level and set `0x43C64A` [verified] |
+| `21` | 1+ | sub-command via `0x401D30`: `00` stop (sets `0x43C64A`), `01`/`02` 3 bytes (drawing), `03` 0 bytes, `04`–`07` none (default), `08` u32 milliseconds wait [verified] |
+| `22` | 1 | run entry n of this script recursively, then continue [verified] |
 | `24` | 2+2n | choice: `msg n {text, rel_jump}×n` (`0x410330`) [verified length] |
-| `28` | 3 | load script `(a<<8)|b`, jump to entry c [verified] |
-| `29` | 1 | jump to entry n [verified] |
-| `2B` | 2 | choice from a pre-registered list (`0x410490`) [verified length] |
-| `2D`, `2F` | 3 | store a return point (script, entry) [inferred] |
-| `2E`, `30` | 0 | return to the stored point [verified] |
-| `55` | 1 | skip n+1 bytes (relative jump) [verified] |
-| `56`–`5B` | 3 | `var[a] ? b` → skip c bytes; `56` is `==` [verified]; others are the other comparisons [?] |
-| `6A`, `69` | 1 | show message n [inferred] |
-| `61` | 2 | probably `var[a] = b` [inferred] |
+| `28` | 3 | load script `(a<<8)|b`, go to entry c [verified] |
+| `29` | 1 | go to entry n [verified] |
+| `2B` | 2 | place choice (ToHeart's "where to go"): candidates are registered beforehand with `SET` into vars `0xB1`–`0xC1`; followed by one `6B` + `GOTO` group per candidate (`0x410490`) [verified length, behaviour inferred] |
+| `2D`, `2F` | 3 | store a return point (script, entry) in slot 1 / slot 2 [verified] |
+| `2E`, `30` | 0 | go to the point stored in slot 1 / slot 2 [verified] |
+| `32`, `33` | 1 | call `0x404650` / `0x4042F0` [?] |
+| `3C` | 1 | background (`0x405930`, file name `S%02d%c.LF2`) [verified call; number/letter mapping in progress] |
+| `41` / `42` | 1 | event CG `H%02x.LF2` / `V%02x.LF2` (`0x40FF70` / `0x410090`) [verified call] |
+| `43` | 3 | character sprite `C%04x.LF2` (`0x421560`, also used by text code `43`) [verified call] |
+| `55` | 1 | relative jump [verified] |
+| `56`–`5B` | 3 | `var[a]` `==` `!=` `>` `<` `>=` `<=` `b` → jump c [verified] |
+| `5C` / `5D` | 1 | jump if `0x410240(0x427708)` is non-zero / zero [verified] |
+| `5E` / `5F` | 3 | jump if bit b of `var[a]` is set / clear [verified] |
+| `60` | 1 | jump if input flag `0x20` is set [verified] |
+| `61` | 2 | `var[a] = b` [verified] |
+| `62` | 2 | `var[a] += b` [verified] |
+| `63` | 3 | set (c ≠ 0) or clear bit b of `var[a]` [verified] |
+| `69`, `6A` | 1 | show message n (`0x4025C0`) [verified] |
+| `70`–`7C` | 0–1 | screen/palette transitions (`0x40FB30`, `0x40FB80`, `0x40F6C0`, …) [?] |
+| `80`, `88` | 1 | play CD track (`0x401230`) [verified call] |
+| `81`, `82`, `85`, `86` | 0 | CD music control (stop / status / fade) [?] |
+| `A0` | 1 | load sound effect `TH_VD%02d.P16` (`0x401A20`) [verified call] |
+| `A2` | 2 | play sound effect (`0x4016B0`) [verified call] |
 | `FF` | 0 | end of script |
 
 All other opcodes: argument count known (see `tools/scndis.py`), meaning [?].
@@ -57,7 +76,7 @@ handler are ignored. With the LZSS window correctly initialised to `0xFF`
 | `B1` | 0 | x = 0; y += 30 unless right after an automatic wrap [verified] |
 | `B2` | 0 | wait for click (cursor icon `0xFA`) [verified] |
 | `B3` | 0 | wait for click (icon `0xFD`), page end [verified wait; clearing [?]] |
-| `43` | 3 | calls `0x421560` with (a, b<<8|c) [?] |
+| `43` | 3 | character sprite: `0x421560(a, b<<8|c)`, the same loader as bytecode `43` [verified call] |
 | others | see `src/text.c` | lengths from the handlers [verified by boundary check], meanings [?] |
 
 Layout (`0x4134E3`–`0x4135D8`) [verified]:
@@ -77,3 +96,12 @@ Layout (`0x4134E3`–`0x4135D8`) [verified]:
 - In-game text is drawn with colour `0xE5` and shadow `0xE4`. The fixed system
   palette set at `0x403430` makes `0xE4` black and `0xE5` white.
 - `0x414540` draws the shadow at (+2, +2) first, then the text colour.
+
+## 5. Typing and wait icons [verified]
+
+- After each character the screen is updated and the engine waits
+  `byte[0x434878] × 10 ms`. That byte is only ever set to 1, so 10 ms per character.
+- A click while typing shows the rest up to the next wait at once (`0x4122A7`).
+- Wait icons are font glyphs drawn at the text cursor: `B2` → `0xFA` (▶),
+  `B3` → `0xFD` (page). Every 30 ms a counter (0–7) advances; at 3 the saved
+  26×26 background is restored, at 7 the icon is drawn again (`0x414270`).
