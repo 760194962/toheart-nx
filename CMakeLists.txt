@@ -4,7 +4,7 @@ project(toheart-nx C)
 set(CMAKE_C_STANDARD 99)
 find_package(SDL2 REQUIRED)
 
-add_executable(toheart-nx src/main.c src/pak.c src/formats.c src/text.c)
+add_executable(toheart-nx src/main.c src/pak.c src/formats.c src/text.c src/vm.c)
 # SDL2main has to come before SDL2 on the link line (MinGW)
 if(TARGET SDL2::SDL2main)
   target_link_libraries(toheart-nx PRIVATE SDL2::SDL2main)

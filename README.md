@@ -5,19 +5,22 @@ run the original PC data faithfully on **Nintendo Switch** (homebrew `.nro`) and
 
 No game data is included. You need your own copy of the 1997 PC version.
 
-## Status: v0.1 — format test viewer
+## Status: v0.2 — plays the scenario
 
-Not playable yet. It opens the original archives, shows a background and pages through
-the scenario text with the original font and the original line-layout rules.
+Starts the game from the beginning and follows the original script: backgrounds,
+event CGs, character sprites (with the time-of-day palettes from `CHR_PAL.DAT`),
+messages with the original layout, typing speed and wait icons, both kinds of choices.
 
 | Part | State |
 |---|---|
-| LEAFPACK archives (key derived at runtime) | done |
-| LF2 images | done |
-| KNJ font, text layout (wrap, kinsoku) | done |
-| Message control codes | waits / newlines done, the rest skipped |
-| Script bytecode | argument lengths done, semantics in progress |
-| Sound effects (P16), CD music, saves, menus, effects | not started |
+| Archives, images, font, text layout, typing, wait icons | done |
+| Script interpreter: variables, conditions, jumps, calls, day changes | done |
+| Backgrounds, CGs, character sprites | done (positions/palettes from the EXE) |
+| Choices (normal and place selection) | done (look approximate) |
+| Screen transitions (33 effects) | instant for now |
+| Calendar / clock animations | not yet (only the date/time variables change) |
+| CD music, sound effects | not yet |
+| Right-click menu, save/load, title screen, album | not yet |
 
 ## Testing v0.1
 
@@ -33,10 +36,8 @@ to `sdmc:/switch/toheart/`. Launch hbmenu from a game title (hold R) rather than
 
 | Action | Switch | PC |
 |---|---|---|
-| next line / page | A, touch | Enter, Space, Z, left click |
-| next / previous script file | R / L, D-pad right / left | → / ←, PageDown / PageUp |
-| next / previous message | D-pad down / up | ↓ / ↑ |
-| next background | X | X |
+| next line / page, confirm | A, touch | Enter, Space, Z, left click |
+| move in a choice | D-pad up / down | ↑ / ↓ |
 | info bar on/off | Y | F1 |
 | quit | + | Esc |
 
@@ -48,7 +49,7 @@ different places, text that should be on a new page.
 PC: `cmake -S . -B build && cmake --build build` (needs SDL2).
 Switch: devkitPro with `switch-sdl2`, then `make -f Makefile.switch`.
 
-Test without a window: `toheart-nx <dir> --shot out.bmp 0005.SCN <msg> <advances> [BG.LF2]`.
+Test without a window: `toheart-nx <dir> --shot out.bmp <presses>` (choices take the first option).
 
 ## Layout
 

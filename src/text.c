@@ -86,6 +86,7 @@ int text_run(TextState *t, int one_char) {
         case 0xB2: return TEXT_WAIT;
         case 0xB3: return TEXT_PAGE;
         default:
+            if (t->ctrl && t->p + ARGS[b] <= t->end) t->ctrl(t->ctx, b, t->p);
             t->p += ARGS[b];
             if (t->p > t->end) t->p = t->end;
             break;

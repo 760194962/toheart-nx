@@ -13,6 +13,8 @@ typedef struct {
     int margin;
     int wrapped;        /* set by an automatic line wrap; suppresses the next B0/B1 */
     GlyphFn glyph;
+    /* control codes other than layout/waits, with a pointer to their arguments */
+    void (*ctrl)(void *ctx, int code, const uint8_t *args);
     void *ctx;
 } TextState;
 
