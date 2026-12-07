@@ -5,7 +5,7 @@
 /* Draws one glyph (0-based index into the 24x24 font) at x,y. */
 typedef void (*GlyphFn)(void *ctx, int glyph, int x, int y);
 
-enum { TEXT_RUN, TEXT_WAIT, TEXT_PAGE, TEXT_END };
+enum { TEXT_RUN, TEXT_WAIT, TEXT_PAGE, TEXT_END, TEXT_CHAR };
 
 typedef struct {
     const uint8_t *p, *end;
@@ -17,7 +17,8 @@ typedef struct {
 } TextState;
 
 void text_begin(TextState *t, const uint8_t *msg, int len);
-/* Runs until a wait code (B2 -> TEXT_WAIT, B3 -> TEXT_PAGE) or the end (AF). */
-int  text_run(TextState *t);
+/* Runs until a wait code (B2 -> TEXT_WAIT, B3 -> TEXT_PAGE) or the end (AF).
+ * With one_char set it also returns TEXT_CHAR after each drawn character. */
+int  text_run(TextState *t, int one_char);
 
 #endif

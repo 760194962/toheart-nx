@@ -129,28 +129,107 @@ static void open_scn(int idx) {
 
 static int msg_count(void) { return scn.nblocks >= 2 ? scn.block[1].nentries : 0; }
 
+/* ---------- typing and the wait icon ----------
+ * 0x4135D8: after each character the screen is updated and the engine waits
+ * byte[0x434878] * 10 ms (only ever set to 1 -> 10 ms). A click while typing
+ * shows the rest up to the next wait at once (0x4122A7).
+ * 0x414270: the wait icon is a font glyph (B2 -> 0xFA "▶", B3 -> 0xFD page icon)
+ * drawn at the text cursor; every 30 ms a counter advances (0-7) and on 3 the
+ * saved 26x26 background is put back, on 7 the icon is drawn again. */
+#define CHAR_MS 10
+#define ICON_MS 30
+static uint32_t next_char_ms, next_icon_ms;
+static int instant, icon_on, icon_tick, icon_x, icon_y, icon_glyph;
+static uint32_t icon_save[26 * 26];
+
+static void icon_area(int save) {
+    for (int y = 0; y < 26; y++)
+        for (int x = 0; x < 26; x++) {
+            int px = icon_x + x, py = icon_y + y;
+            if (px < 0 || py < 0 || px >= SCREEN_W || py >= SCREEN_H) continue;
+            if (save) icon_save[y * 26 + x] = fb[py * SCREEN_W + px];
+            else fb[py * SCREEN_W + px] = icon_save[y * 26 + x];
+        }
+}
+
+static void icon_show(int glyph, uint32_t now) {
+    icon_glyph = glyph; icon_x = ts.x; icon_y = ts.y;
+    icon_area(1);
+    glyph_cb(NULL, icon_glyph, icon_x, icon_y);
+    icon_on = 1; icon_tick = 0; next_icon_ms = now + ICON_MS;
+}
+
+static void icon_hide(void) {
+    if (icon_on) icon_area(0);
+    icon_on = 0;
+}
+
+static void icon_update(uint32_t now) {
+    if (!icon_on) return;
+    while ((int32_t)(now - next_icon_ms) >= 0) {
+        next_icon_ms += ICON_MS;
+        icon_tick = (icon_tick + 1) & 7;
+        if ((icon_tick & 3) == 3) {
+            if (icon_tick >= 4) glyph_cb(NULL, icon_glyph, icon_x, icon_y);
+            else icon_area(0);
+        }
+    }
+}
+
+static void start_msg(int m);
+
+static void enter_state(int r, uint32_t now) {
+    text_state = r;
+    if (r == TEXT_WAIT) icon_show(0xFA - 1, now);
+    else if (r == TEXT_PAGE) icon_show(0xFD - 1, now);
+}
+
+/* run the typewriter up to `now` */
+static void type_update(uint32_t now) {
+    while (text_state == TEXT_RUN) {
+        if (instant) { enter_state(text_run(&ts, 0), now); break; }
+        if ((int32_t)(now - next_char_ms) < 0) break;
+        int r = text_run(&ts, 1);
+        if (r == TEXT_CHAR) {
+            next_char_ms += CHAR_MS;
+            if ((int32_t)(now - next_char_ms) > 100) next_char_ms = now;
+        } else enter_state(r, now);
+    }
+    if (text_state == TEXT_END) {          /* message done: go on to the next one */
+        int next = msg_cur + 1;
+        if (next >= msg_count()) { open_scn(scn_cur + 1); next = 0; }
+        start_msg(next);
+    }
+}
+
 static void start_msg(int m) {
     int n = msg_count();
-    if (n == 0) { msg_cur = 0; text_state = TEXT_END; clear_page(); return; }
+    icon_hide();
+    if (n == 0) { msg_cur = 0; text_state = TEXT_WAIT; clear_page(); return; }
     if (m < 0) m = n - 1;
     if (m >= n) m = 0;
     msg_cur = m;
     clear_page();
     text_begin(&ts, scn.block[1].entry[m], scn.block[1].entry_len[m]);
-    text_state = text_run(&ts);
+    text_state = TEXT_RUN; instant = 0; next_char_ms = SDL_GetTicks();
 }
 
 static void advance(void) {
-    if (text_state == TEXT_WAIT) {
-        text_state = text_run(&ts);
-    } else if (text_state == TEXT_PAGE) {
-        clear_page();
-        text_state = text_run(&ts);
-    } else {
-        int next = msg_cur + 1;
-        if (next >= msg_count()) { open_scn(scn_cur + 1); next = 0; }
-        start_msg(next);
+    uint32_t now = SDL_GetTicks();
+    if (text_state == TEXT_RUN) {
+        instant = 1;                        /* show the rest of this part at once */
+    } else if (text_state == TEXT_WAIT || text_state == TEXT_PAGE) {
+        icon_hide();
+        if (text_state == TEXT_PAGE) clear_page();
+        text_state = TEXT_RUN; instant = 0; next_char_ms = now;
     }
+}
+
+/* finish everything up to the next wait at once (screenshot mode) */
+static void advance_now(void) {
+    advance();
+    instant = 1;
+    type_update(SDL_GetTicks());
 }
 
 /* ---------- main ---------- */
@@ -209,7 +288,8 @@ int main(int argc, char **argv) {
         load_bg(bg_list[bg_cur]);
         open_scn(pak_find(&scnpak, argv[4]));
         start_msg(atoi(argv[5]));
-        for (int i = atoi(argv[6]); i > 0; i--) advance();
+        instant = 1; type_update(0);
+        for (int i = atoi(argv[6]); i > 0; i--) advance_now();
         SDL_Surface *s = SDL_CreateRGBSurfaceFrom(fb, SCREEN_W, SCREEN_H, 32, SCREEN_W * 4,
                                                   0xFF0000, 0xFF00, 0xFF, 0);
         int r = SDL_SaveBMP(s, argv[3]);
@@ -330,6 +410,8 @@ int main(int argc, char **argv) {
 #ifdef __SWITCH__
         if (!appletMainLoop()) running = 0;
 #endif
+        type_update(SDL_GetTicks());
+        icon_update(SDL_GetTicks());
         SDL_UpdateTexture(tex, NULL, fb, SCREEN_W * 4);
         SDL_RenderClear(ren);
         SDL_RenderCopy(ren, tex, NULL, NULL);

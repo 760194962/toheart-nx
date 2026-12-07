@@ -54,7 +54,8 @@ static void newline(TextState *t) {
     t->x = t->margin;
 }
 
-static void put_char(TextState *t, unsigned v) {
+static int put_char(TextState *t, unsigned v) {
+    int drawn = 0;
     t->wrapped = 0;
     if (t->x >= WRAP_X) {
         int hang = 0;
@@ -64,18 +65,19 @@ static void put_char(TextState *t, unsigned v) {
         if (!hang) { t->wrapped = 1; newline(t); }
     }
     if (v == 0x1FFF) v = 0;
-    if (v) t->glyph(t->ctx, (int)v - 1, t->x, t->y);
+    if (v) { t->glyph(t->ctx, (int)v - 1, t->x, t->y); drawn = 1; }
     t->x += CHAR_W;
     if (t->x >= HANG_X) { t->wrapped = 1; newline(t); }
+    return drawn;
 }
 
-int text_run(TextState *t) {
+int text_run(TextState *t, int one_char) {
     while (t->p < t->end) {
         uint8_t b = *t->p++;
         if (b == 0xAF) return TEXT_END;
         if (b < 0x20) {
             if (t->p >= t->end) break;
-            put_char(t, ((unsigned)b << 8) | *t->p++);
+            if (put_char(t, ((unsigned)b << 8) | *t->p++) && one_char) return TEXT_CHAR;
             continue;
         }
         switch (b) {
