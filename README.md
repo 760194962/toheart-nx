@@ -21,8 +21,9 @@ the scenario text with the original font and the original line-layout rules.
 
 ## Testing v0.1
 
-Builds come from GitHub Actions: open the latest run under **Actions** and download
-`toheart-nx-windows` or `toheart-nx-switch`.
+Every push to `main` is built by GitHub Actions and published to the
+[`nightly` pre-release](https://github.com/760194962/toheart-nx/releases/tag/nightly):
+`toheart-nx-windows.zip` (exe + SDL2.dll) and `toheart-nx.nro`.
 
 **PC (Windows):** put `toheart-nx.exe` and `SDL2.dll` in the ToHeart folder (next to
 `LVNS3DAT.PAK` and `LVNS3SCN.PAK`) and run it, or run `toheart-nx.exe <ToHeart folder>`.
