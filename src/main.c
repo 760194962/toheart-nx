@@ -55,7 +55,8 @@ static void draw_glyph_color(int g, int x, int y, uint32_t color) {
 }
 
 /* 0x414540 draws the shadow colour at (+2, +2) first, then the text colour.
- * The two colours (palette indices) are not resolved yet: white/black for now. */
+ * In-game text uses palette 0xE5 (white) with shadow 0xE4 (black), both set
+ * in the fixed system palette at 0x403430. */
 static void glyph_cb(void *ctx, int g, int x, int y) {
     (void)ctx;
     draw_glyph_color(g, x + 2, y + 2, 0xFF000000);
@@ -95,8 +96,17 @@ static void load_bg(int idx) {
     free(d);
 }
 
+/* While a message is shown, 0x4025C0 -> 0x40F230 scales palette entries
+ * 0x00-0xE3 (all background/character colours) by level/N with
+ * level = N*10/15, i.e. to 2/3 brightness. Entries 0xE4+ (text white 0xE5,
+ * shadow black 0xE4, cursors) are left as they are. */
+static uint32_t dim(uint32_t c) {
+    uint32_t r = (c >> 16 & 0xFF) * 10 / 15, g = (c >> 8 & 0xFF) * 10 / 15, b = (c & 0xFF) * 10 / 15;
+    return 0xFF000000u | r << 16 | g << 8 | b;
+}
+
 static void clear_page(void) {
-    memcpy(fb, bg, sizeof fb);
+    for (int i = 0; i < SCREEN_W * SCREEN_H; i++) fb[i] = dim(bg[i]);
     ts.x = ts.margin = TEXT_X;
     ts.y = TEXT_Y;
     ts.wrapped = 0;

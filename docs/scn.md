@@ -67,3 +67,13 @@ Layout (`0x4134E3`–`0x4135D8`) [verified]:
   table at `0x4279F8` (。、」… may hang) and x < 616.
 - After drawing, if x ≥ 616 the line wraps.
 - Character value `0x1FFF` is drawn as a blank.
+
+## 4. Message display (from `0x4025C0`) [verified]
+
+- Before a message is drawn, a copy of the palette is made and
+  `0x40F230` scales entries `0x00–0xE3` to `level / N` with `level = N × 10 / 15`:
+  the background and characters are shown at **2/3 brightness** while text is up.
+  Entries `0xE4` and above are left unchanged.
+- In-game text is drawn with colour `0xE5` and shadow `0xE4`. The fixed system
+  palette set at `0x403430` makes `0xE4` black and `0xE5` white.
+- `0x414540` draws the shadow at (+2, +2) first, then the text colour.
