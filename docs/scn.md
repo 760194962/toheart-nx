@@ -105,3 +105,23 @@ Layout (`0x4134E3`–`0x4135D8`) [verified]:
 - Wait icons are font glyphs drawn at the text cursor: `B2` → `0xFA` (▶),
   `B3` → `0xFD` (page). Every 30 ms a counter (0–7) advances; at 3 the saved
   26×26 background is restored, at 7 the icon is drawn again (`0x414270`).
+
+## 6. Display palette and the commands inside messages [verified]
+
+Messages carry the same media commands as the bytecode (`3C` background,
+`43` character, `70`–`7C` palette, `80`–`88` CD, `A0`–`A7` sound, …) plus a few
+of their own. The original runs in 256 colours: drawing changes the back buffer
+and the logical palette; what is seen depends on the *display* palette, whose
+state is kept in `0x436F87`: 0 black, 1 normal, 2 white, 3 dimmed. Every palette
+operation re-outputs the whole back buffer (`0x40FB30` → `0x404190(0)`).
+
+| Code | Meaning |
+|---|---|
+| `70`, `76` | display = logical palette (state 1) |
+| `71` | display all black (state 0) |
+| `72 n` / `73 n` | fade to black / from black, n × 800 ms (`0x40F6C0` / `0x40F550`) |
+| `77 n` / `78 n` | fade to white / from white, n × 800 ms |
+| `7A` / `79` | dim to 2/3 / undim, 300 ms (`0x40ED00` / `0x40EFA0`) |
+| `74` / `75` | save / restore the palette |
+| `B7 n` | wait n × 10 ms (messages only) |
+| `BD`/`BE`/`BF` `n out in` | change background / V CG / H CG (n = 0: black) with an out and an in transition, then wait 1 s and dim (`0x412C42`) |

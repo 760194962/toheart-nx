@@ -171,13 +171,6 @@ int vm_run(Vm *vm) {
             else if (a[0] == 0xF1) vm->var[0xAE]++;
             else vm->var[0xAE] = a[0];
             break;
-        case 0x3C: vm->host.bg(vm->host.ctx, a[0]); break;
-        case 0x3D: vm->host.bg_erase(vm->host.ctx, a[0]); break;
-        case 0x3F: vm->host.fill(vm->host.ctx, a[0]); break;
-        case 0x41: vm->host.cg(vm->host.ctx, 'H', a[0]); break;
-        case 0x42: vm->host.cg(vm->host.ctx, 'V', a[0]); break;
-        case 0x43: vm->host.chr(vm->host.ctx, a[0], a[1] << 8 | a[2]); break;
-        case 0x45: vm->host.show(vm->host.ctx, a[0]); break;
         case 0x55: vm->pos = next + (int8_t)a[0]; break;
         case 0x56: case 0x57: case 0x58: case 0x59: case 0x5A: case 0x5B: {
             int v = vm->var[a[0]], c = a[1], t;
@@ -204,12 +197,12 @@ int vm_run(Vm *vm) {
             else vm->var[a[0]] &= (uint8_t)~(1 << (a[1] & 7));
             break;
         case 0x69: case 0x6A: vm->msg = a[0]; return VM_MSG;
-        case 0x80: case 0x88: vm->host.cd(vm->host.ctx, op, a[0]); break;
-        case 0x81: case 0x82: case 0x85: case 0x86: vm->host.cd(vm->host.ctx, op, 0); break;
-        case 0xA0: case 0xA4: case 0xA5: vm->host.se(vm->host.ctx, op, a[0], 0); break;
-        case 0xA2: case 0xA7: vm->host.se(vm->host.ctx, op, a[0], a[1]); break;
-        case 0xA1: case 0xA3: case 0xA6: vm->host.se(vm->host.ctx, op, 0, 0); break;
-        default: break;                                /* known length, behaviour not implemented */
+        default:                                       /* media / screen: handled by the engine */
+            if ((op >= 0x3C && op <= 0x4B) || (op >= 0x70 && op <= 0x7D) || (op >= 0x80 && op <= 0x88) || (op >= 0xA0 && op <= 0xA8)) {
+                int ms = vm->host.cmd(vm->host.ctx, op, a);
+                if (ms > 0) { vm->wait_ms = ms; return VM_WAIT; }
+            }
+            break;
         }
     }
     ERR("interpreter loop guard hit");

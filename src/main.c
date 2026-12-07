@@ -33,8 +33,15 @@ static uint8_t *chr_pal; static size_t chr_pal_len;
  * -> text overlay (not affected by the message dimming) */
 static uint32_t clean[W * H], back[W * H], screen[W * H], fb[W * H];
 static uint32_t textl[W * H];            /* 0 = transparent */
-static int dim_on;
 static int cur_bg = -1;
+
+/* Display palette state (0x436F87): what the player sees is the screen through
+ * a palette that can be black, normal, white or dimmed to 2/3 (text colours
+ * 0xE4+ are not dimmed). Fades interpolate linearly between two states. */
+enum { D_BLACK, D_NORMAL, D_WHITE, D_DIM };
+static int disp = D_BLACK, disp_from = D_BLACK;
+static uint32_t anim_start, anim_dur;          /* anim_dur 0 = no animation */
+static uint32_t now_ms;
 
 typedef struct { int id; int order; } Slot;
 static Slot slots[6];
@@ -50,9 +57,6 @@ static char last_trace[96];
 
 static uint32_t rgb(int r, int g, int b) { return 0xFF000000u | r << 16 | g << 8 | b; }
 
-static uint32_t dim(uint32_t c) {           /* 0x40F230 with level = N*10/15 */
-    return rgb((c >> 16 & 0xFF) * 10 / 15, (c >> 8 & 0xFF) * 10 / 15, (c & 0xFF) * 10 / 15);
-}
 
 static void glyph_to(uint32_t *dst, int g, int x, int y, uint32_t color) {
     if (g < 0 || g >= font_count) return;
@@ -76,10 +80,30 @@ static void glyph_cb(void *ctx, int g, int x, int y) {
     glyph_to(textl, g, x, y, text_color);
 }
 
+static int chan(int state, int c, int is_text) {
+    switch (state) {
+    case D_BLACK: return 0;
+    case D_WHITE: return 255;
+    case D_DIM:   return is_text ? c : c * 10 / 15;   /* 0x40F230, level N*10/15 */
+    default:      return c;
+    }
+}
+
 static void present(void) {
+    int p = 256;                                       /* progress 0..256 */
+    if (anim_dur) {
+        uint32_t e = now_ms - anim_start;
+        p = e >= anim_dur ? 256 : (int)(e * 256 / anim_dur);
+    }
     for (int i = 0; i < W * H; i++) {
-        uint32_t t = textl[i];
-        fb[i] = t ? t : (dim_on ? dim(screen[i]) : screen[i]);
+        uint32_t t = textl[i], c = t ? t : screen[i];
+        int out[3];
+        for (int k = 0; k < 3; k++) {
+            int v = c >> (16 - 8 * k) & 0xFF;
+            int a0 = chan(disp_from, v, t != 0), a1 = chan(disp, v, t != 0);
+            out[k] = a0 + (a1 - a0) * p / 256;
+        }
+        fb[i] = rgb(out[0], out[1], out[2]);
     }
 }
 
@@ -158,8 +182,7 @@ static int h_load_script(void *ctx, int id, Scn *out) {
     return r;
 }
 
-static void h_bg(void *ctx, int n) {                 /* 0x405930 */
-    (void)ctx;
+static void h_bg(int n) {                             /* 0x405930 */
     clear_slots();
     switch (n) {
     case 0x00: fill(clean, rgb(0, 0, 0)); break;
@@ -193,27 +216,25 @@ static void h_bg(void *ctx, int n) {                 /* 0x405930 */
     compose();
 }
 
-static void h_bg_erase(void *ctx, int mode) {          /* 0x405C40 */
-    (void)ctx;
+static void h_bg_erase(int mode) {                     /* 0x405C40 */
     for (int s = 0; s < 6; s++)
         if (mode == 0 || s % 3 == mode - 1) slots[s].id = -1;
     compose();
 }
 
-static void h_fill(void *ctx, int c) {                 /* 0x405DD0, shown at once */
-    (void)ctx;
+static void h_fill(int c) {                             /* 0x405DD0, shown at once */
     clear_slots();
     fill(clean, c == 0 ? rgb(0, 0, 0) : rgb(255, 255, 255));
     compose();
     memcpy(screen, back, sizeof screen);
 }
 
-static void h_cg(void *ctx, int kind, int n) {
-    (void)ctx;
+static void h_cg(int kind, int n) {
     char name[16];
     snprintf(name, sizeof name, "%c%02X.LF2", kind, n);
     clear_slots();
     fill(clean, rgb(0, 0, 0));
+    if (n == 0) { compose(); return; }        /* 0 = black screen */
     LF2Image img;
     if (load_lf2(name, &img) == 0) {
         blit(clean, &img, img.x, img.y, (const uint8_t (*)[3])img.pal);
@@ -222,8 +243,7 @@ static void h_cg(void *ctx, int kind, int n) {
     compose();
 }
 
-static void h_chr(void *ctx, int slot, int id) {       /* 0x421560 */
-    (void)ctx;
+static void h_chr(int slot, int id) {                 /* 0x421560 */
     if ((id & 0xFF) == 0xFF) return;
     slot %= 6;
     slots[slot].id = id;
@@ -231,26 +251,100 @@ static void h_chr(void *ctx, int slot, int id) {       /* 0x421560 */
     compose();
 }
 
-static void h_show(void *ctx, int effect) {            /* 45: transitions not implemented yet */
-    (void)ctx; (void)effect;
-    memcpy(screen, back, sizeof screen);
-}
-
-static void h_cd(void *ctx, int op, int arg) {
-    (void)ctx;
-    if (op == 0x80 || op == 0x88) snprintf(last_trace, sizeof last_trace, "CD track %d", arg);
-}
-static void h_se(void *ctx, int op, int a, int b) { (void)ctx; (void)op; (void)a; (void)b; }
 static void h_trace(void *ctx, const char *m) { (void)ctx; snprintf(last_trace, sizeof last_trace, "%s", m); }
 
-/* control codes inside messages */
-static void text_ctrl(void *ctx, int code, const uint8_t *a) {
+/* ---------------- display steps (fades, waits, scene changes) ---------------- */
+
+enum { ST_ANIM, ST_WAIT, ST_SCENE };
+typedef struct { int kind, to, dur, op, n; } Step;
+static Step q[16];
+static int qh, qt, q_started;
+static uint32_t q_start;
+
+static int enqueue(int kind, int to, int dur, int op, int n) {
+    if (qt < 16) q[qt++] = (Step){kind, to, dur, op, n};
+    return dur;
+}
+
+static void show_back(void) { memcpy(screen, back, sizeof screen); }
+
+static void scene_load(int op, int n) {               /* BD/BE/BF/C0 load part */
+    if (op == 0xBD) h_bg(n);
+    else if (op == 0xBE) h_cg('V', n);
+    else h_cg('H', n);
+    show_back();                                      /* "in" transition: instant for now */
+}
+
+static void steps_update(uint32_t now) {
+    while (qh < qt) {
+        Step *st = &q[qh];
+        if (!q_started) {
+            q_started = 1; q_start = now;
+            if (st->kind == ST_ANIM) {
+                disp_from = disp; disp = st->to; anim_start = now; anim_dur = st->dur;
+            } else if (st->kind == ST_SCENE) scene_load(st->op, st->n);
+        }
+        if ((uint32_t)(now - q_start) < (uint32_t)st->dur) break;
+        if (st->kind == ST_ANIM) { disp_from = disp; anim_dur = 0; }
+        qh++; q_started = 0;
+    }
+    if (qh >= qt) qh = qt = 0;
+}
+
+static void steps_finish(void) {                       /* jump to the end of everything queued */
+    while (qh < qt) {
+        Step *st = &q[qh];
+        if (!q_started && st->kind == ST_SCENE) scene_load(st->op, st->n);
+        if (st->kind == ST_ANIM) disp = st->to;
+        qh++; q_started = 0;
+    }
+    disp_from = disp; anim_dur = 0; qh = qt = 0;
+}
+
+#define FADE_MS(n) ((n) * 800)                        /* 0x40F550 etc.: n*25*32 ms */
+
+/* one media/screen opcode, from the bytecode or from a message */
+static int cmd(void *ctx, int op, const uint8_t *a) {
     (void)ctx;
-    if (code == 0x43) {                                 /* character sprite, shown at once */
-        h_chr(NULL, a[0], a[1] << 8 | a[2]);
-        memcpy(screen, back, sizeof screen);
+    /* palette operations re-output the whole back buffer through the new
+     * palette (0x40FB30 -> 0x404190(0) when the desktop is above 8 bpp) */
+    if (op >= 0x70 && op <= 0x7C && op != 0x74 && op != 0x75) show_back();
+    switch (op) {
+    case 0x3C: h_bg(a[0]); return 0;
+    case 0x3D: h_bg_erase(a[0]); return 0;
+    case 0x3F: h_fill(a[0]); return 0;
+    case 0x41: h_cg('H', a[0]); return 0;
+    case 0x42: h_cg('V', a[0]); return 0;
+    case 0x43: h_chr(a[0], a[1] << 8 | a[2]); show_back(); return 0;
+    case 0x45: show_back(); return 0;                 /* 33 transition effects: instant for now */
+    case 0x61: vm.var[a[0]] = a[1]; return 0;         /* in messages */
+    case 0x62: vm.var[a[0]] += a[1]; return 0;
+    case 0x70: case 0x76: disp = disp_from = D_NORMAL; anim_dur = 0; return 0;   /* 0x40FB30 */
+    case 0x71: disp = disp_from = D_BLACK; anim_dur = 0; return 0;               /* 0x40FB80 */
+    case 0x72: case 0x7C: if (disp == D_BLACK) return 0; return enqueue(ST_ANIM, D_BLACK, FADE_MS(a[0]), 0, 0);
+    case 0x73: case 0x7B: if (disp == D_NORMAL) return 0; return enqueue(ST_ANIM, D_NORMAL, FADE_MS(a[0]), 0, 0);
+    case 0x77: if (disp == D_WHITE) return 0; return enqueue(ST_ANIM, D_WHITE, FADE_MS(a[0]), 0, 0);
+    case 0x78: if (disp == D_NORMAL) return 0; return enqueue(ST_ANIM, D_NORMAL, FADE_MS(a[0]), 0, 0);
+    case 0x79: if (disp != D_DIM) return 0; return enqueue(ST_ANIM, D_NORMAL, 300, 0, 0);          /* 0x40EFA0 */
+    case 0x7A: if (disp != D_NORMAL && disp != D_WHITE) return 0; return enqueue(ST_ANIM, D_DIM, 300, 0, 0); /* 0x40ED00 */
+    case 0x80: case 0x88: snprintf(last_trace, sizeof last_trace, "CD track %d", a[0]); return 0;
+    case 0xB7: return a[0] * 10;                       /* wait n*10 ms (0x403FA0) */
+    case 0xBD: case 0xBE: case 0xBF: case 0xC0: {      /* scene change with transitions (0x412C42) */
+        int n = a[0], out = a[1], in = a[2], ms = 0;
+        if (op == 0xBD && n == cur_bg) return 0;
+        if (out != 0 && out != 0x0B && disp == D_DIM) { ms += enqueue(ST_ANIM, D_NORMAL, 300, 0, 0); ms += enqueue(ST_WAIT, 0, 200, 0, 0); }
+        ms += enqueue(ST_SCENE, 0, 0, op, n);
+        (void)in;
+        if (n != 0) ms += enqueue(ST_WAIT, 0, 1000, 0, 0);
+        ms += enqueue(ST_ANIM, D_DIM, 300, 0, 0);
+        return ms;
+    }
+    default: return 0;
     }
 }
+
+/* control codes inside messages */
+static int text_ctrl(void *ctx, int code, const uint8_t *a) { return cmd(ctx, code, a); }
 
 /* ---------------- typing, waits, choices ---------------- */
 
@@ -263,9 +357,9 @@ static uint32_t next_after(uint32_t start) {          /* GetTickCount pacing, se
     return (uint32_t)((t * TICK_US + 999) / 1000);
 }
 
-enum { S_TYPE, S_WAIT, S_PAGE, S_CHOICE, S_SLEEP, S_END };
+enum { S_TYPE, S_WAIT, S_PAGE, S_CHOICE, S_SLEEP, S_END, S_PAUSE };
 static int state = S_END, instant;
-static uint32_t next_char, next_icon, sleep_until;
+static uint32_t next_char, next_icon, sleep_until, pause_until;
 static int icon_on, icon_tick, icon_x, icon_y, icon_glyph;
 static uint32_t icon_save[26 * 26];
 static int choice_cur, choice_y0;
@@ -307,7 +401,7 @@ static void begin_message(int m, uint32_t now) {
     msg_scn = &vm.scn;
     icon_hide();
     text_reset();
-    dim_on = 1;
+    if (disp == D_NORMAL && !anim_dur) disp = disp_from = D_DIM;   /* 0x4025C0 dims at once */
     text_color = 0xFFFFFFFF;
     if (!msg_ok(m)) { state = S_END; snprintf(status, sizeof status, "missing message %d", m); return; }
     text_begin(&ts, msg_scn->block[1].entry[m], msg_scn->block[1].entry_len[m]);
@@ -337,7 +431,6 @@ static void after_text(uint32_t now) {               /* message finished */
     if (state == S_CHOICE) return;
     icon_hide();
     memset(textl, 0, sizeof textl);
-    dim_on = 0;
     run_vm(now);
 }
 
@@ -346,6 +439,7 @@ static void type_update(uint32_t now) {
         if (!instant && (int32_t)(now - next_char) < 0) break;
         int r = text_run(&ts, !instant);
         if (r == TEXT_CHAR) { next_char = next_after(next_char); if ((int32_t)(now - next_char) > 100) next_char = now; continue; }
+        if (r == TEXT_PAUSE) { state = S_PAUSE; pause_until = now + ts.pause_ms; break; }
         if (r == TEXT_WAIT) { state = S_WAIT; icon_show(0xFA - 1, now); }
         else if (r == TEXT_PAGE) { state = S_PAGE; icon_show(0xFD - 1, now); }
         else {                                            /* TEXT_END */
@@ -396,7 +490,10 @@ static void move_choice(int d) {
 }
 
 static void update(uint32_t now) {
-    if (state == S_SLEEP && (int32_t)(now - sleep_until) >= 0) { state = S_END; run_vm(now); }
+    now_ms = now;
+    steps_update(now);
+    if (state == S_PAUSE && (int32_t)(now - pause_until) >= 0) { steps_finish(); state = S_TYPE; next_char = now; }
+    if (state == S_SLEEP && (int32_t)(now - sleep_until) >= 0) { steps_finish(); state = S_END; run_vm(now); }
     type_update(now);
     icon_update(now);
 }
@@ -449,7 +546,7 @@ static void open_data(const char *dir) {
 }
 
 static void start_game(void) {
-    vm.host = (VmHost){ NULL, h_load_script, h_bg, h_bg_erase, h_fill, h_cg, h_chr, h_show, h_cd, h_se, h_trace };
+    vm.host = (VmHost){ NULL, h_load_script, cmd, h_trace };
     clear_slots();
     fill(clean, rgb(0, 0, 0)); fill(back, rgb(0, 0, 0)); fill(screen, rgb(0, 0, 0));
     if (vm_start(&vm, 0x0000, 1) != 0) { snprintf(status, sizeof status, "ERROR: %s", vm.error); state = S_END; return; }
@@ -465,9 +562,11 @@ int main(int argc, char **argv) {
     if (argc > 4 && strcmp(argv[2], "--shot") == 0) {
         start_game();
         for (int i = atoi(argv[4]); i > 0 && state != S_END; i--) {
-            for (int k = 0; k < 10000 && (state == S_TYPE || state == S_SLEEP); k++) { instant = 1; if (state == S_SLEEP) sleep_until = 0; update(0xFFFFFFF0u); }
-            press_a(0);
-            for (int k = 0; k < 10000 && (state == S_TYPE || state == S_SLEEP); k++) { instant = 1; if (state == S_SLEEP) sleep_until = 0; update(0xFFFFFFF0u); }
+            uint32_t t = 1000;
+            for (int k = 0; k < 10000 && (state == S_TYPE || state == S_SLEEP || state == S_PAUSE); k++) { instant = 1; t += 5000; update(t); }
+            press_a(t);
+            for (int k = 0; k < 10000 && (state == S_TYPE || state == S_SLEEP || state == S_PAUSE); k++) { instant = 1; t += 5000; update(t); }
+            now_ms = t + 5000; steps_update(now_ms);
         }
         present();
         icon_hide();

@@ -7,14 +7,9 @@
 typedef struct {
     void *ctx;
     int  (*load_script)(void *ctx, int id, Scn *out);     /* 0 = ok */
-    void (*bg)(void *ctx, int n);                         /* 3C */
-    void (*bg_erase)(void *ctx, int mode);                /* 3D */
-    void (*fill)(void *ctx, int color);                   /* 3F */
-    void (*cg)(void *ctx, int kind, int n);               /* 41 'H' / 42 'V' */
-    void (*chr)(void *ctx, int slot, int id);             /* 43 */
-    void (*show)(void *ctx, int effect);                  /* 45 */
-    void (*cd)(void *ctx, int op, int arg);               /* 80-88 */
-    void (*se)(void *ctx, int op, int a, int b);          /* A0-A7 */
+    /* media/screen opcodes (3C-48, 61-62 in text, 70-7C, 80-88, A0-A8, B7, BD-C0),
+     * shared by bytecode and messages; returns milliseconds the script must wait */
+    int  (*cmd)(void *ctx, int op, const uint8_t *args);
     void (*trace)(void *ctx, const char *msg);
 } VmHost;
 
