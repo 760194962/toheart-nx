@@ -48,7 +48,8 @@ All other opcodes: argument count known (see `tools/scndis.py`), meaning [?].
 Interpreter: `0x4122C9`. A byte < `0x20` starts a 2-byte big-endian character
 (value − 1 = glyph number). `0xAF` ends a message. Otherwise: control code,
 switch on byte − `0x25` (index `0x413820`, jumps `0x4136CC`). Bytes without a
-handler are ignored.
+handler are ignored. With the LZSS window correctly initialised to `0xFF`
+(see the asset notes), only 189 unhandled bytes remain over all scripts.
 
 | Code | Args | Meaning |
 |---|---|---|
@@ -56,7 +57,6 @@ handler are ignored.
 | `B1` | 0 | x = 0; y += 30 unless right after an automatic wrap [verified] |
 | `B2` | 0 | wait for click (cursor icon `0xFA`) [verified] |
 | `B3` | 0 | wait for click (icon `0xFD`), page end [verified wait; clearing [?]] |
-| `FF` | 1 | `FF xx` is a 2-byte unit. Treating it so lowers the number of unknown codes over all scripts from 18,906 to 74 [inferred — the place where the EXE consumes it is not found yet] |
 | `43` | 3 | calls `0x421560` with (a, b<<8|c) [?] |
 | others | see `src/text.c` | lengths from the handlers [verified by boundary check], meanings [?] |
 

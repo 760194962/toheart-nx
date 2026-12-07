@@ -6,7 +6,7 @@ Decompressed bytes are inverted (^0xFF). Each block = u16 count, u16 offsets[cou
 """
 import struct
 def lzss(src, need):
-    ring=bytearray(4096); r=0xFEE; out=bytearray(); i=0
+    ring=bytearray(b"\xff"*4096); r=0xFEE; out=bytearray(); i=0
     while len(out)<need:
         f=src[i]; i+=1
         for b in range(7,-1,-1):

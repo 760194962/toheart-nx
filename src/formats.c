@@ -4,7 +4,9 @@
 
 long leaf_lzss(const uint8_t *src, size_t srclen, uint8_t *out, size_t need) {
     uint8_t ring[4096];
-    memset(ring, 0, sizeof ring);
+    /* The window starts as 0xFF (= 0x00 after the final inversion). With 0 here,
+     * 276 of 522 LF2 images get stray pixels and SCN text gets bogus 0xFF bytes. */
+    memset(ring, 0xFF, sizeof ring);
     unsigned r = 0xFEE;
     size_t i = 0, o = 0;
     while (o < need) {

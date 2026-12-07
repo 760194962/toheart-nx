@@ -11,7 +11,7 @@ Header (little endian):
   0x16 u16 npal            number of palette entries
   0x18 npal * (B, G, R)
   data_offset: LZSS stream
-LZSS: 4096-byte ring, write position starts at 0xFEE, ring initially 0.
+LZSS: 4096-byte ring, write position starts at 0xFEE, ring initially 0xFF.
   flag byte read MSB first; bit 0 = literal byte (stored as-is),
   bit 1 = back reference: two bytes, both inverted (^0xFF):
       a, b -> ring_pos = (a >> 4) | (b << 4), length = (a & 0x0F) + 3
@@ -26,7 +26,7 @@ def parse_header(d):
     return dict(x=x, y=y, w=w, h=h, doff=doff, trans=None if trans == 0xFFFF else trans, pal=pal)
 
 def lzss(src, need):
-    ring = bytearray(4096); r = 0xFEE; out = bytearray(); i = 0; n = len(src)
+    ring = bytearray(b"\xff" * 4096); r = 0xFEE; out = bytearray(); i = 0; n = len(src)
     while i < n and len(out) < need:
         f = src[i]; i += 1
         for b in range(7, -1, -1):

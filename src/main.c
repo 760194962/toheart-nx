@@ -54,11 +54,11 @@ static void draw_glyph_color(int g, int x, int y, uint32_t color) {
     }
 }
 
-/* Text colour/shadow are placeholders until the original drawing routine
- * (0x414540) is analysed. */
+/* 0x414540 draws the shadow colour at (+2, +2) first, then the text colour.
+ * The two colours (palette indices) are not resolved yet: white/black for now. */
 static void glyph_cb(void *ctx, int g, int x, int y) {
     (void)ctx;
-    draw_glyph_color(g, x + 1, y + 1, 0xFF000000);
+    draw_glyph_color(g, x + 2, y + 2, 0xFF000000);
     draw_glyph_color(g, x, y, 0xFFFFFFFF);
 }
 
@@ -70,7 +70,7 @@ static int ascii_glyph(char c) {
 }
 
 static void draw_ascii(const char *s, int x, int y) {
-    for (; *s; s++, x += 14) {
+    for (; *s; s++, x += 24) {
         int g = ascii_glyph(*s);
         if (g >= 0) { draw_glyph_color(g, x + 1, y + 1, 0xFF000000); draw_glyph_color(g, x, y, 0xFFFFFF00); }
     }
@@ -219,6 +219,14 @@ int main(int argc, char **argv) {
     SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!ren) ren = SDL_CreateRenderer(win, -1, 0);
     SDL_RenderSetLogicalSize(ren, SCREEN_W, SCREEN_H);
+#ifdef __SWITCH__
+    /* 480 -> 720 is 1.5x: nearest would make strokes uneven, so filter */
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "linear");
+#else
+    /* whole-number scaling only, so every source pixel gets the same size */
+    SDL_RenderSetIntegerScale(ren, SDL_TRUE);
+    SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, "nearest");
+#endif
     SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, SCREEN_W, SCREEN_H);
 
 #ifdef __SWITCH__
@@ -309,7 +317,8 @@ int main(int argc, char **argv) {
             for (int i = (SCREEN_H - 30) * SCREEN_W; i < SCREEN_W * SCREEN_H; i++) fb[i] = (fb[i] >> 2 & 0x3F3F3F) | 0xFF000000;
             char info[96];
             const char *sn = scnpak.entries[scn_cur].name;
-            snprintf(info, sizeof info, "SCN %.4s  MSG %d of %d  BG %.8s", sn, msg_cur, msg_count(), dat.entries[bg_list[bg_cur]].name);
+            const char *bn = dat.entries[bg_list[bg_cur]].name;
+            snprintf(info, sizeof info, "%.4s %d %d %.*s", sn, msg_cur, msg_count(), (int)(strchr(bn, '.') ? strchr(bn, '.') - bn : 8), bn);
             draw_ascii(info, 6, SCREEN_H - 27);
             SDL_UpdateTexture(tex, NULL, fb, SCREEN_W * 4);
             SDL_RenderClear(ren);

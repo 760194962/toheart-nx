@@ -83,12 +83,6 @@ int text_run(TextState *t) {
         case 0xB1: t->x = 0; if (!t->wrapped) t->y += LINE_H; break;
         case 0xB2: return TEXT_WAIT;
         case 0xB3: return TEXT_PAGE;
-        case 0xFF:
-            /* "FF xx" is a 2-byte unit in the data (FF FF, FF E5, FF 95 ...): treating
-             * it so drops unknown codes in all 993 scripts from 18906 to 74.
-             * Where LVNS3.EXE consumes it is not located yet. */
-            if (t->p < t->end) t->p++;
-            break;
         default:
             t->p += ARGS[b];
             if (t->p > t->end) t->p = t->end;
