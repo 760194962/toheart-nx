@@ -8,7 +8,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <dirent.h>
 #include "pak.h"
+#include "disc.h"
 #include "formats.h"
 #include "text.h"
 #include "vm.h"
@@ -671,12 +674,52 @@ static void fatal(const char *msg) {
     exit(1);
 }
 
+static Disc disc;
+static int use_disc;
+
+static int ends_with_ci(const char *s, const char *suf) {
+    size_t a = strlen(s), b = strlen(suf);
+    return a >= b && strcasecmp(s + a - b, suf) == 0;
+}
+
+/* Opens the PAKs from a CD image: `path` is a .cue, or a folder holding one. */
+static int try_disc(const char *path) {
+    char cue[1024] = {0};
+    if (ends_with_ci(path, ".cue")) snprintf(cue, sizeof cue, "%s", path);
+    else {
+        DIR *dp = opendir(path);
+        if (!dp) return 0;
+        struct dirent *e;
+        while ((e = readdir(dp)) != NULL)
+            if (ends_with_ci(e->d_name, ".cue")) { snprintf(cue, sizeof cue, "%s/%s", path, e->d_name); break; }
+        closedir(dp);
+        if (!cue[0]) return 0;
+    }
+    if (disc_open(&disc, cue) != 0) return 0;
+    size_t dl = 0, sl = 0;
+    uint8_t *d = disc_read_file(&disc, "LVNS3DAT.PAK", &dl);
+    uint8_t *sc = d ? disc_read_file(&disc, "LVNS3SCN.PAK", &sl) : NULL;
+    if (!d || !sc || pak_open_mem(&dat, d, dl) != 0 || pak_open_mem(&scnpak, sc, sl) != 0) {
+        if (!dat.data) free(d);
+        if (!scnpak.data) free(sc);
+        pak_close(&dat); pak_close(&scnpak);
+        return 0;
+    }
+    return 1;
+}
+
 static void open_data(const char *dir) {
     char path[1024], err[1400];
-    snprintf(path, sizeof path, "%s/LVNS3DAT.PAK", dir);
-    if (pak_open(&dat, path) != 0) { snprintf(err, sizeof err, "Cannot open %s\nCopy LVNS3DAT.PAK and LVNS3SCN.PAK there.", path); fatal(err); }
-    snprintf(path, sizeof path, "%s/LVNS3SCN.PAK", dir);
-    if (pak_open(&scnpak, path) != 0) { snprintf(err, sizeof err, "Cannot open %s", path); fatal(err); }
+    use_disc = try_disc(dir);
+    if (!use_disc) {
+        snprintf(path, sizeof path, "%s/LVNS3DAT.PAK", dir);
+        if (pak_open(&dat, path) != 0) {
+            snprintf(err, sizeof err, "No ToHeart data in %s\nPut the CD image there (.cue + .bin),\nor LVNS3DAT.PAK and LVNS3SCN.PAK.", dir);
+            fatal(err);
+        }
+        snprintf(path, sizeof path, "%s/LVNS3SCN.PAK", dir);
+        if (pak_open(&scnpak, path) != 0) { snprintf(err, sizeof err, "Cannot open %s", path); fatal(err); }
+    }
     size_t flen;
     font = pak_read_name(&dat, "KNJ_ALL.KNJ", &flen);
     if (!font) fatal("KNJ_ALL.KNJ not found in LVNS3DAT.PAK");
@@ -724,6 +767,7 @@ int main(int argc, char **argv) {
 #endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER) != 0) fatal(SDL_GetError());
     if (audio_init(dir) != 0) snprintf(last_trace, sizeof last_trace, "no audio");
+    if (use_disc) audio_use_disc(&disc);
 #ifdef __SWITCH__
     SDL_Window *win = SDL_CreateWindow("toheart-nx", 0, 0, 1280, 720, 0);
 #else

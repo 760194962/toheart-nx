@@ -2,10 +2,13 @@
 #define TH_AUDIO_H
 #include <stdint.h>
 #include <stddef.h>
+#include "disc.h"
 
-/* CD music from <dir>/music/TrackNN.mp3 (the files made for _inmm), and the
+/* CD music from the disc image, or else <dir>/music/TrackNN.mp3 (the files
+ * made for _inmm), and the
  * single sound-effect buffer (TH_VDxx.P16, 22050 Hz mono 16-bit). */
 int  audio_init(const char *data_dir);
+void audio_use_disc(const Disc *d);           /* play CD-DA from the image instead of mp3s */
 void audio_quit(void);
 
 int  audio_music_play(int track, int loop);   /* 0 = ok */

@@ -39,9 +39,16 @@ static void derive_key(const uint8_t *t, uint8_t *k) {
 }
 
 int pak_open(Pak *p, const char *path) {
+    size_t len = 0;
+    uint8_t *data = read_file(path, &len);
+    if (!data) { memset(p, 0, sizeof *p); return -1; }
+    return pak_open_mem(p, data, len);
+}
+
+int pak_open_mem(Pak *p, uint8_t *data, size_t len) {
     memset(p, 0, sizeof *p);
-    p->data = read_file(path, &p->len);
-    if (!p->data) return -1;
+    p->data = data;
+    p->len = len;
     if (p->len < 10 + 48 || memcmp(p->data, "LEAFPACK", 8) != 0) return -2;
     p->count = p->data[8] | (p->data[9] << 8);
     size_t tlen = (size_t)p->count * 24;

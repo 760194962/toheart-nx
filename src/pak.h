@@ -17,6 +17,7 @@ typedef struct {
 } Pak;
 
 int  pak_open(Pak *p, const char *path);
+int  pak_open_mem(Pak *p, uint8_t *data, size_t len);   /* takes ownership of malloc'd data */
 void pak_close(Pak *p);
 int  pak_find(const Pak *p, const char *name);
 /* Returns malloc'd decrypted copy of entry i, *len set. */
