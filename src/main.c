@@ -131,13 +131,26 @@ static int msg_count(void) { return scn.nblocks >= 2 ? scn.block[1].nentries : 0
 
 /* ---------- typing and the wait icon ----------
  * 0x4135D8: after each character the screen is updated and the engine waits
- * byte[0x434878] * 10 ms (only ever set to 1 -> 10 ms). A click while typing
+ * byte[0x434878] * 10 ms (only ever set to 1 -> 10 ms) by polling GetTickCount
+ * until it has moved on by more than 10. GetTickCount only steps every
+ * 15.625 ms on Windows NT and later, so the real pace is one character per
+ * tick; next_char_after() reproduces that. A click while typing
  * shows the rest up to the next wait at once (0x4122A7).
  * 0x414270: the wait icon is a font glyph (B2 -> 0xFA "▶", B3 -> 0xFD page icon)
  * drawn at the text cursor; every 30 ms a counter advances (0-7) and on 3 the
  * saved 26x26 background is put back, on 7 the icon is drawn again. */
 #define CHAR_MS 10
+#define TICK_US 15625               /* GetTickCount step on Windows NT+ */
 #define ICON_MS 30
+
+/* first time after `start` at which a GetTickCount-style clock has advanced
+ * by more than CHAR_MS */
+static uint32_t next_char_after(uint32_t start) {
+    uint64_t t0 = (uint64_t)start * 1000 / TICK_US;   /* tick index at start */
+    uint64_t t = t0 + 1;
+    while ((t - t0) * TICK_US / 1000 <= CHAR_MS) t++;
+    return (uint32_t)((t * TICK_US + 999) / 1000);
+}
 static uint32_t next_char_ms, next_icon_ms;
 static int instant, icon_on, icon_tick, icon_x, icon_y, icon_glyph;
 static uint32_t icon_save[26 * 26];
@@ -191,7 +204,7 @@ static void type_update(uint32_t now) {
         if ((int32_t)(now - next_char_ms) < 0) break;
         int r = text_run(&ts, 1);
         if (r == TEXT_CHAR) {
-            next_char_ms += CHAR_MS;
+            next_char_ms = next_char_after(next_char_ms);
             if ((int32_t)(now - next_char_ms) > 100) next_char_ms = now;
         } else enter_state(r, now);
     }
