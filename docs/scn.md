@@ -154,3 +154,9 @@ Transitions used by the scripts (in / out counts over all 993 files):
 | 3, 4, 9 | spiral / spiral wipe / shutter — approximated |
 
 Waits use `0x404000(t0, n)`: until GetTickCount − t0 > n × 10.
+
+## 8. Music numbers [verified]
+
+The number in `80`/`88`/`87` is not a CD track. `0x401230` looks it up in a byte
+table at `0x428540` and adds 1 (track 1 is data): 0–26 → tracks 2–28,
+27–31 → tracks 31–35, 32 → 29, 33 → 30.
