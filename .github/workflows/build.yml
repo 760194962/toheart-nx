@@ -11,8 +11,8 @@ jobs:
     container: devkitpro/devkita64:latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install switch-sdl2
-        run: dkp-pacman -Sy --noconfirm --needed switch-sdl2
+      - name: Check switch-sdl2 (shipped in the image)
+        run: ls $DEVKITPRO/portlibs/switch/lib/libSDL2.a
       - name: Build NRO
         run: make -f Makefile.switch -j"$(nproc)"
       - uses: actions/upload-artifact@v4
