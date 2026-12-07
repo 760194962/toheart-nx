@@ -1,0 +1,55 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  switch:
+    runs-on: ubuntu-latest
+    container: devkitpro/devkita64:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install switch-sdl2
+        run: dkp-pacman -Sy --noconfirm --needed switch-sdl2
+      - name: Build NRO
+        run: make -f Makefile.switch -j"$(nproc)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toheart-nx-switch
+          path: toheart-nx.nro
+
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-SDL2
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS="-static-libgcc"
+          cmake --build build
+          mkdir -p dist
+          cp build/toheart-nx.exe dist/
+          cp /mingw64/bin/SDL2.dll dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: toheart-nx-windows
+          path: dist/
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libsdl2-dev
+      - run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build

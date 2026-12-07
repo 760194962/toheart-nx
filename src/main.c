@@ -1,0 +1,330 @@
+/* toheart-nx v0.1 — format test viewer.
+ *
+ * Not the game yet: it opens the original LVNS3DAT.PAK / LVNS3SCN.PAK,
+ * shows a background and pages through the scenario text with the original
+ * font and the original line-layout rules, so the formats can be checked on
+ * PC and on Switch.
+ */
+#include <SDL.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "pak.h"
+#include "formats.h"
+#include "text.h"
+
+#ifdef __SWITCH__
+#include <switch.h>
+#define DATA_DIR "sdmc:/switch/toheart"
+#else
+#define DATA_DIR "."
+#endif
+
+#define SCREEN_W 640
+#define SCREEN_H 480
+#define TEXT_X 16
+#define TEXT_Y 10
+
+static Pak dat, scnpak;
+static uint8_t *font;               /* KNJ_ALL.KNJ: 24x24, 1 bpp, 72 bytes per glyph */
+static int font_count;
+static uint32_t fb[SCREEN_W * SCREEN_H];
+static uint32_t bg[SCREEN_W * SCREEN_H];
+
+static int *bg_list, bg_count, bg_cur;
+static int scn_cur, msg_cur, show_info = 1;
+static Scn scn;
+static TextState ts;
+static int text_state = TEXT_END;
+
+/* ---------- drawing ---------- */
+
+static void draw_glyph_color(int g, int x, int y, uint32_t color) {
+    if (g < 0 || g >= font_count) return;
+    const uint8_t *gl = font + g * 72;
+    for (int yy = 0; yy < 24; yy++) {
+        int py = y + yy;
+        if (py < 0 || py >= SCREEN_H) continue;
+        uint32_t row = ((uint32_t)gl[yy * 3] << 16) | (gl[yy * 3 + 1] << 8) | gl[yy * 3 + 2];
+        for (int xx = 0; xx < 24; xx++) {
+            int px = x + xx;
+            if (px < 0 || px >= SCREEN_W) continue;
+            if (row & (0x800000u >> xx)) fb[py * SCREEN_W + px] = color;
+        }
+    }
+}
+
+/* Text colour/shadow are placeholders until the original drawing routine
+ * (0x414540) is analysed. */
+static void glyph_cb(void *ctx, int g, int x, int y) {
+    (void)ctx;
+    draw_glyph_color(g, x + 1, y + 1, 0xFF000000);
+    draw_glyph_color(g, x, y, 0xFFFFFFFF);
+}
+
+static int ascii_glyph(char c) {
+    if (c >= 'A' && c <= 'Z') return 1 + (c - 'A');
+    if (c >= 'a' && c <= 'z') return 27 + (c - 'a');
+    if (c >= '0' && c <= '9') return 53 + (c - '0');
+    return -1;
+}
+
+static void draw_ascii(const char *s, int x, int y) {
+    for (; *s; s++, x += 14) {
+        int g = ascii_glyph(*s);
+        if (g >= 0) { draw_glyph_color(g, x + 1, y + 1, 0xFF000000); draw_glyph_color(g, x, y, 0xFFFFFF00); }
+    }
+}
+
+static void load_bg(int idx) {
+    for (int i = 0; i < SCREEN_W * SCREEN_H; i++) bg[i] = 0xFF000000;
+    size_t len;
+    uint8_t *d = pak_read(&dat, idx, &len);
+    LF2Image img;
+    if (d && lf2_decode(d, len, &img) == 0) {
+        for (int y = 0; y < img.h; y++)
+            for (int x = 0; x < img.w; x++) {
+                int px = img.x + x, py = img.y + y;
+                if (px >= SCREEN_W || py >= SCREEN_H) continue;
+                uint8_t c = img.pixels[y * img.w + x];
+                if ((int)c == img.trans || c >= img.npal) continue;
+                bg[py * SCREEN_W + px] = 0xFF000000u | (img.pal[c][0] << 16) | (img.pal[c][1] << 8) | img.pal[c][2];
+            }
+        lf2_free(&img);
+    }
+    free(d);
+}
+
+static void clear_page(void) {
+    memcpy(fb, bg, sizeof fb);
+    ts.x = ts.margin = TEXT_X;
+    ts.y = TEXT_Y;
+    ts.wrapped = 0;
+    ts.glyph = glyph_cb;
+    ts.ctx = NULL;
+}
+
+/* ---------- scenario navigation ---------- */
+
+static void open_scn(int idx) {
+    scn_free(&scn);
+    if (idx < 0) idx = scnpak.count - 1;
+    if (idx >= scnpak.count) idx = 0;
+    scn_cur = idx;
+    size_t len;
+    uint8_t *d = pak_read(&scnpak, idx, &len);
+    if (d) scn_decode(d, len, &scn);
+    free(d);
+}
+
+static int msg_count(void) { return scn.nblocks >= 2 ? scn.block[1].nentries : 0; }
+
+static void start_msg(int m) {
+    int n = msg_count();
+    if (n == 0) { msg_cur = 0; text_state = TEXT_END; clear_page(); return; }
+    if (m < 0) m = n - 1;
+    if (m >= n) m = 0;
+    msg_cur = m;
+    clear_page();
+    text_begin(&ts, scn.block[1].entry[m], scn.block[1].entry_len[m]);
+    text_state = text_run(&ts);
+}
+
+static void advance(void) {
+    if (text_state == TEXT_WAIT) {
+        text_state = text_run(&ts);
+    } else if (text_state == TEXT_PAGE) {
+        clear_page();
+        text_state = text_run(&ts);
+    } else {
+        int next = msg_cur + 1;
+        if (next >= msg_count()) { open_scn(scn_cur + 1); next = 0; }
+        start_msg(next);
+    }
+}
+
+/* ---------- main ---------- */
+
+static void fatal(const char *msg) {
+#ifdef __SWITCH__
+    consoleInit(NULL);
+    padConfigureInput(1, HidNpadStyleSet_NpadStandard);
+    PadState pad;
+    padInitializeDefault(&pad);
+    printf("toheart-nx\n\n%s\n\nPress + to exit.\n", msg);
+    while (appletMainLoop()) {
+        padUpdate(&pad);
+        if (padGetButtonsDown(&pad) & HidNpadButton_Plus) break;
+        consoleUpdate(NULL);
+    }
+    consoleExit(NULL);
+#else
+    fprintf(stderr, "%s\n", msg);
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "toheart-nx", msg, NULL);
+#endif
+    exit(1);
+}
+
+int main(int argc, char **argv) {
+    const char *dir = argc > 1 ? argv[1] : DATA_DIR;
+    char path[1024], err[1400];
+
+    snprintf(path, sizeof path, "%s/LVNS3DAT.PAK", dir);
+    if (pak_open(&dat, path) != 0) {
+        snprintf(err, sizeof err, "Cannot open %s\nCopy LVNS3DAT.PAK and LVNS3SCN.PAK there.", path);
+        fatal(err);
+    }
+    snprintf(path, sizeof path, "%s/LVNS3SCN.PAK", dir);
+    if (pak_open(&scnpak, path) != 0) {
+        snprintf(err, sizeof err, "Cannot open %s", path);
+        fatal(err);
+    }
+    size_t flen;
+    font = pak_read_name(&dat, "KNJ_ALL.KNJ", &flen);
+    if (!font) fatal("KNJ_ALL.KNJ not found in LVNS3DAT.PAK");
+    font_count = (int)(flen / 72);
+
+    bg_list = calloc(dat.count, sizeof(int));
+    for (int i = 0; i < dat.count; i++) {
+        const char *n = dat.entries[i].name;
+        if ((n[0] == 'S' || n[0] == 'V' || n[0] == 'H') && strstr(n, ".LF2")) bg_list[bg_count++] = i;
+    }
+    int s01 = pak_find(&dat, "S01D.LF2");
+    for (int i = 0; i < bg_count; i++) if (bg_list[i] == s01) bg_cur = i;
+
+#ifndef __SWITCH__
+    /* test mode: toheart-nx DIR --shot OUT.bmp SCN MSG ADVANCES [BG] */
+    if (argc > 6 && strcmp(argv[2], "--shot") == 0) {
+        if (argc > 7) { int b = pak_find(&dat, argv[7]); for (int i = 0; i < bg_count; i++) if (bg_list[i] == b) bg_cur = i; }
+        load_bg(bg_list[bg_cur]);
+        open_scn(pak_find(&scnpak, argv[4]));
+        start_msg(atoi(argv[5]));
+        for (int i = atoi(argv[6]); i > 0; i--) advance();
+        SDL_Surface *s = SDL_CreateRGBSurfaceFrom(fb, SCREEN_W, SCREEN_H, 32, SCREEN_W * 4,
+                                                  0xFF0000, 0xFF00, 0xFF, 0);
+        int r = SDL_SaveBMP(s, argv[3]);
+        SDL_FreeSurface(s);
+        return r == 0 ? 0 : 1;
+    }
+#endif
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER) != 0) fatal(SDL_GetError());
+#ifdef __SWITCH__
+    SDL_Window *win = SDL_CreateWindow("toheart-nx", 0, 0, 1280, 720, 0);
+#else
+    SDL_Window *win = SDL_CreateWindow("toheart-nx", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+                                       SCREEN_W * 2, SCREEN_H * 2, SDL_WINDOW_RESIZABLE);
+#endif
+    if (!win) fatal(SDL_GetError());
+    SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+    if (!ren) ren = SDL_CreateRenderer(win, -1, 0);
+    SDL_RenderSetLogicalSize(ren, SCREEN_W, SCREEN_H);
+    SDL_Texture *tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, SCREEN_W, SCREEN_H);
+
+#ifdef __SWITCH__
+    for (int i = 0; i < SDL_NumJoysticks(); i++) SDL_JoystickOpen(i);
+#else
+    for (int i = 0; i < SDL_NumJoysticks(); i++) if (SDL_IsGameController(i)) SDL_GameControllerOpen(i);
+#endif
+
+    load_bg(bg_list[bg_cur]);
+    open_scn(pak_find(&scnpak, "0005.SCN") >= 0 ? pak_find(&scnpak, "0005.SCN") : 0);
+    start_msg(0);
+
+    int running = 1;
+    while (running) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            enum { NONE, ADV, NEXT_SCN, PREV_SCN, NEXT_MSG, PREV_MSG, NEXT_BG, INFO, QUIT } act = NONE;
+            switch (e.type) {
+            case SDL_QUIT: act = QUIT; break;
+            case SDL_KEYDOWN:
+                switch (e.key.keysym.sym) {
+                case SDLK_RETURN: case SDLK_SPACE: case SDLK_z: act = ADV; break;
+                case SDLK_RIGHT: case SDLK_PAGEDOWN: act = NEXT_SCN; break;
+                case SDLK_LEFT: case SDLK_PAGEUP: act = PREV_SCN; break;
+                case SDLK_DOWN: act = NEXT_MSG; break;
+                case SDLK_UP: act = PREV_MSG; break;
+                case SDLK_x: act = NEXT_BG; break;
+                case SDLK_F1: act = INFO; break;
+                case SDLK_ESCAPE: act = QUIT; break;
+                }
+                break;
+            case SDL_MOUSEBUTTONDOWN:
+                if (e.button.button == SDL_BUTTON_LEFT) act = ADV;
+                break;
+            case SDL_FINGERDOWN: act = ADV; break;
+#ifdef __SWITCH__
+            case SDL_JOYBUTTONDOWN:
+                /* libnx SDL2 joystick buttons: A0 B1 X2 Y3 L6 R7 ZL8 ZR9 +10 -11 dpad 12-15 */
+                switch (e.jbutton.button) {
+                case 0: act = ADV; break;
+                case 7: case 14: act = NEXT_SCN; break;
+                case 6: case 12: act = PREV_SCN; break;
+                case 15: act = NEXT_MSG; break;
+                case 13: act = PREV_MSG; break;
+                case 2: act = NEXT_BG; break;
+                case 3: act = INFO; break;
+                case 10: act = QUIT; break;
+                }
+                break;
+#else
+            case SDL_CONTROLLERBUTTONDOWN:
+                switch (e.cbutton.button) {
+                case SDL_CONTROLLER_BUTTON_A: act = ADV; break;
+                case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: act = NEXT_SCN; break;
+                case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: case SDL_CONTROLLER_BUTTON_DPAD_LEFT: act = PREV_SCN; break;
+                case SDL_CONTROLLER_BUTTON_DPAD_DOWN: act = NEXT_MSG; break;
+                case SDL_CONTROLLER_BUTTON_DPAD_UP: act = PREV_MSG; break;
+                case SDL_CONTROLLER_BUTTON_X: act = NEXT_BG; break;
+                case SDL_CONTROLLER_BUTTON_Y: act = INFO; break;
+                case SDL_CONTROLLER_BUTTON_START: act = QUIT; break;
+                }
+                break;
+#endif
+            }
+            switch (act) {
+            case ADV: advance(); break;
+            case NEXT_SCN: open_scn(scn_cur + 1); start_msg(0); break;
+            case PREV_SCN: open_scn(scn_cur - 1); start_msg(0); break;
+            case NEXT_MSG: start_msg(msg_cur + 1); break;
+            case PREV_MSG: start_msg(msg_cur - 1); break;
+            case NEXT_BG:
+                bg_cur = (bg_cur + 1) % bg_count; load_bg(bg_list[bg_cur]); start_msg(msg_cur); break;
+            case INFO: show_info = !show_info; break;
+            case QUIT: running = 0; break;
+            default: break;
+            }
+        }
+#ifdef __SWITCH__
+        if (!appletMainLoop()) running = 0;
+#endif
+        SDL_UpdateTexture(tex, NULL, fb, SCREEN_W * 4);
+        SDL_RenderClear(ren);
+        SDL_RenderCopy(ren, tex, NULL, NULL);
+        if (show_info) {
+            /* info line drawn into a scratch copy so the page is not disturbed */
+            static uint32_t save[SCREEN_W * 30];
+            memcpy(save, fb + (SCREEN_H - 30) * SCREEN_W, sizeof save);
+            for (int i = (SCREEN_H - 30) * SCREEN_W; i < SCREEN_W * SCREEN_H; i++) fb[i] = (fb[i] >> 2 & 0x3F3F3F) | 0xFF000000;
+            char info[96];
+            const char *sn = scnpak.entries[scn_cur].name;
+            snprintf(info, sizeof info, "SCN %.4s  MSG %d of %d  BG %.8s", sn, msg_cur, msg_count(), dat.entries[bg_list[bg_cur]].name);
+            draw_ascii(info, 6, SCREEN_H - 27);
+            SDL_UpdateTexture(tex, NULL, fb, SCREEN_W * 4);
+            SDL_RenderClear(ren);
+            SDL_RenderCopy(ren, tex, NULL, NULL);
+            memcpy(fb + (SCREEN_H - 30) * SCREEN_W, save, sizeof save);
+        }
+        SDL_RenderPresent(ren);
+    }
+
+    SDL_DestroyTexture(tex);
+    SDL_DestroyRenderer(ren);
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    scn_free(&scn);
+    free(font); free(bg_list);
+    pak_close(&dat); pak_close(&scnpak);
+    return 0;
+}

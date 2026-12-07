@@ -1,0 +1,13 @@
+build/
+build-switch/
+*.nro
+*.nacp
+*.elf
+*.map
+*.PAK
+*.pak
+*.SCN
+*.KNJ
+*.SAV
+*.bmp
+__pycache__/

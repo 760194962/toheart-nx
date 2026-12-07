@@ -1,0 +1,16 @@
+cmake_minimum_required(VERSION 3.16)
+project(toheart-nx C)
+
+set(CMAKE_C_STANDARD 99)
+find_package(SDL2 REQUIRED)
+
+add_executable(toheart-nx src/main.c src/pak.c src/formats.c src/text.c)
+target_link_libraries(toheart-nx PRIVATE SDL2::SDL2)
+if(TARGET SDL2::SDL2main)
+  target_link_libraries(toheart-nx PRIVATE SDL2::SDL2main)
+endif()
+if(MSVC)
+  target_compile_options(toheart-nx PRIVATE /W3)
+else()
+  target_compile_options(toheart-nx PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
