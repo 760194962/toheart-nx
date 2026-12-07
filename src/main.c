@@ -218,12 +218,25 @@ int main(int argc, char **argv) {
     }
 #endif
 
+#ifndef __SWITCH__
+    /* Draw in real pixels: without this, Windows display scaling (125 %, 150 %)
+     * stretches the whole window again and blurs the text. */
+#ifdef SDL_HINT_WINDOWS_DPI_AWARENESS
+    SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
+#endif
+#endif
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER) != 0) fatal(SDL_GetError());
 #ifdef __SWITCH__
     SDL_Window *win = SDL_CreateWindow("toheart-nx", 0, 0, 1280, 720, 0);
 #else
+    /* largest whole-number multiple of 640x480 that fits on the desktop */
+    int scale = 1;
+    SDL_Rect ub;
+    if (SDL_GetDisplayUsableBounds(0, &ub) == 0)
+        while (SCREEN_W * (scale + 1) <= ub.w - 16 && SCREEN_H * (scale + 1) <= ub.h - 48) scale++;
     SDL_Window *win = SDL_CreateWindow("toheart-nx", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                       SCREEN_W * 2, SCREEN_H * 2, SDL_WINDOW_RESIZABLE);
+                                       SCREEN_W * scale, SCREEN_H * scale,
+                                       SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
 #endif
     if (!win) fatal(SDL_GetError());
     SDL_Renderer *ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
