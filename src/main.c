@@ -256,18 +256,101 @@ static void h_trace(void *ctx, const char *m) { (void)ctx; snprintf(last_trace, 
 
 /* ---------------- display steps (fades, waits, scene changes) ---------------- */
 
-enum { ST_ANIM, ST_WAIT, ST_SCENE };
+enum { ST_ANIM, ST_WAIT, ST_SCENE, ST_TRANS, ST_SET, ST_CLEAR };
 typedef struct { int kind, to, dur, op, n; } Step;
-static Step q[16];
+static Step q[32];
 static int qh, qt, q_started;
 static uint32_t q_start;
 
 static int enqueue(int kind, int to, int dur, int op, int n) {
-    if (qt < 16) q[qt++] = (Step){kind, to, dur, op, n};
+    if (qt < 32) q[qt++] = (Step){kind, to, dur, op, n};
     return dur;
 }
 
-static void show_back(void) { memcpy(screen, back, sizeof screen); }
+static void show_back(void) { memcpy(screen, back, sizeof screen); }   /* 0x418BB0 */
+
+/* ---------------- transitions (0x41A180 in, 0x408EE0 out) ----------------
+ * Each effect copies part of a source image (the back buffer, or black for the
+ * out effects) into the screen in passes, waiting between visible steps with
+ * GetTickCount (0x404000: until more than n*10 ms have passed; the clock steps
+ * every 15.625 ms, so 40 ms -> 46.9, 80 -> 93.8, 20 -> 31.3). */
+enum { TR_INSTANT, TR_COL16, TR_DITHER4, TR_WIPE_L, TR_WIPE_R };
+static const uint16_t DITHER[16] = {0, 1282, 2, 1280, 641, 1923, 643, 1921, 1, 1283, 3, 1281, 640, 1922, 642, 1920}; /* 0x429FA0 */
+static uint32_t black_buf[W * H];
+static int tr_kind, tr_pass, tr_src;                   /* tr_src: 0 back, 1 black */
+
+static void tr_info(int kind, int *npass, int *per_step, int *step_ms) {
+    switch (kind) {
+    case TR_COL16:   *npass = 16; *per_step = 2; *step_ms = 47; break;    /* 0x41B730 */
+    case TR_DITHER4: *npass = 16; *per_step = 2; *step_ms = 94; break;    /* 0x4191A0 */
+    case TR_WIPE_L: case TR_WIPE_R: *npass = 56; *per_step = 1; *step_ms = 31; break; /* 0x41B350 */
+    default:         *npass = 1;  *per_step = 1; *step_ms = 0; break;
+    }
+}
+static int tr_duration(int kind) { int n, p, m; tr_info(kind, &n, &p, &m); return (n + p - 1) / p * m; }
+
+static void cell_copy(const uint32_t *src, int x0, int x1, int k) {   /* 4x4 dither cell order */
+    int dx = DITHER[k] % 640, dy = 3 - DITHER[k] / 640;              /* the DIB is bottom-up */
+    for (int y = dy; y < H; y += 4)
+        for (int x = x0 + dx; x < x1; x += 4) screen[y * W + x] = src[y * W + x];
+}
+
+static void tr_apply(int kind, int k, const uint32_t *src) {
+    switch (kind) {
+    case TR_COL16:
+        for (int y = 0; y < H; y++) for (int x = k; x < W; x += 16) screen[y * W + x] = src[y * W + x];
+        break;
+    case TR_DITHER4: cell_copy(src, 0, W, k); break;
+    case TR_WIPE_L: case TR_WIPE_R:
+        for (int j = 0; j < 16; j++) {
+            int x0 = (k - j) * 16;
+            if (x0 < 0 || x0 >= W) continue;
+            if (kind == TR_WIPE_R) x0 = W - 16 - x0;
+            cell_copy(src, x0, x0 + 16, j);
+        }
+        break;
+    default: memcpy(screen, src, sizeof screen); break;
+    }
+}
+
+/* in effect n -> queue; returns ms */
+static int enqueue(int kind, int to, int dur, int op, int n);
+static int in_effect(int n) {
+    switch (n) {
+    case 0: case 19: case 20: case 21:                   /* 0x41A370: black, show, fade from black */
+        enqueue(ST_SET, D_BLACK, 0, 0, 0);
+        enqueue(ST_TRANS, 0, 0, TR_INSTANT, 0);
+        return enqueue(ST_ANIM, D_NORMAL, 800, 0, 0);
+    case 10: enqueue(ST_SET, D_NORMAL, 0, 0, 0); return enqueue(ST_TRANS, 0, tr_duration(TR_COL16), TR_COL16, 0);
+    case 5: case 12: case 3:                             /* 3 (spiral) approximated */
+        enqueue(ST_SET, D_NORMAL, 0, 0, 0); return enqueue(ST_TRANS, 0, tr_duration(TR_DITHER4), TR_DITHER4, 0);
+    case 8: case 4:                                      /* 4 (spiral wipe) approximated */
+        enqueue(ST_SET, D_NORMAL, 0, 0, 0); return enqueue(ST_TRANS, 0, tr_duration(TR_WIPE_L), TR_WIPE_L, 0);
+    case 9:                                              /* 0x41B550 shutter: approximated */
+        enqueue(ST_SET, D_NORMAL, 0, 0, 0); return enqueue(ST_TRANS, 0, tr_duration(TR_WIPE_R), TR_WIPE_R, 0);
+    case 31:                                             /* 0x41C9A0: copy, then wait 40 ms */
+        enqueue(ST_SET, D_NORMAL, 0, 0, 0); enqueue(ST_TRANS, 0, 0, TR_INSTANT, 0);
+        return enqueue(ST_WAIT, 0, 47, 0, 0);
+    default:                                             /* 11 and the rest: at once */
+        enqueue(ST_SET, D_NORMAL, 0, 0, 0); return enqueue(ST_TRANS, 0, 0, TR_INSTANT, 0);
+    }
+}
+
+/* out effect n: the screen goes to black, then both buffers are cleared */
+static int out_effect(int n) {
+    int ms = 0;
+    switch (n) {
+    case 0: case 31:                                     /* 0x409110 / 0x40BC20: fade to black 1 or 4 units */
+        ms += enqueue(ST_ANIM, D_BLACK, n == 0 ? 800 : 3200, 0, 0); break;
+    case 10: ms += enqueue(ST_TRANS, 0, tr_duration(TR_COL16), TR_COL16, 1); break;
+    case 3: ms += enqueue(ST_TRANS, 0, tr_duration(TR_DITHER4), TR_DITHER4, 1); break;
+    case 8: case 4: ms += enqueue(ST_TRANS, 0, tr_duration(TR_WIPE_L), TR_WIPE_L, 1); break;
+    case 9: ms += enqueue(ST_TRANS, 0, tr_duration(TR_WIPE_R), TR_WIPE_R, 1); break;
+    default: break;                                      /* 11 etc.: straight to black */
+    }
+    ms += enqueue(ST_CLEAR, 0, 0, 0, 0);
+    return ms;
+}
 
 static int queued_track;                              /* 87: play at the next scene change */
 
@@ -276,7 +359,6 @@ static void scene_load(int op, int n) {               /* BD/BE/BF/C0 load part *
     if (op == 0xBD) h_bg(n);
     else if (op == 0xBE) h_cg('V', n);
     else h_cg('H', n);
-    show_back();                                      /* "in" transition: instant for now */
 }
 
 static void steps_update(uint32_t now) {
@@ -287,6 +369,15 @@ static void steps_update(uint32_t now) {
             if (st->kind == ST_ANIM) {
                 disp_from = disp; disp = st->to; anim_start = now; anim_dur = st->dur;
             } else if (st->kind == ST_SCENE) scene_load(st->op, st->n);
+            else if (st->kind == ST_SET) { disp = disp_from = st->to; anim_dur = 0; }
+            else if (st->kind == ST_CLEAR) { clear_slots(); fill(clean, rgb(0,0,0)); fill(back, rgb(0,0,0)); fill(screen, rgb(0,0,0)); }
+            else if (st->kind == ST_TRANS) { tr_kind = st->op; tr_src = st->n; tr_pass = 0; }
+        }
+        if (st->kind == ST_TRANS) {
+            int np, per, sm; tr_info(tr_kind, &np, &per, &sm);
+            int target = sm ? (int)((now - q_start) / sm + 1) * per : np;
+            if (target > np) target = np;
+            while (tr_pass < target) tr_apply(tr_kind, tr_pass++, tr_src ? black_buf : back);
         }
         if ((uint32_t)(now - q_start) < (uint32_t)st->dur) break;
         if (st->kind == ST_ANIM) { disp_from = disp; anim_dur = 0; }
@@ -299,7 +390,13 @@ static void steps_finish(void) {                       /* jump to the end of eve
     while (qh < qt) {
         Step *st = &q[qh];
         if (!q_started && st->kind == ST_SCENE) scene_load(st->op, st->n);
-        if (st->kind == ST_ANIM) disp = st->to;
+        if (!q_started && st->kind == ST_CLEAR) { clear_slots(); fill(clean, rgb(0,0,0)); fill(back, rgb(0,0,0)); fill(screen, rgb(0,0,0)); }
+        if (st->kind == ST_TRANS) {
+            if (!q_started) { tr_kind = st->op; tr_src = st->n; tr_pass = 0; }
+            int np, per, sm; tr_info(tr_kind, &np, &per, &sm);
+            while (tr_pass < np) tr_apply(tr_kind, tr_pass++, tr_src ? black_buf : back);
+        }
+        if (st->kind == ST_ANIM || st->kind == ST_SET) disp = st->to;
         qh++; q_started = 0;
     }
     disp_from = disp; anim_dur = 0; qh = qt = 0;
@@ -310,17 +407,17 @@ static void steps_finish(void) {                       /* jump to the end of eve
 /* one media/screen opcode, from the bytecode or from a message */
 static int cmd(void *ctx, int op, const uint8_t *a) {
     (void)ctx;
-    /* palette operations re-output the whole back buffer through the new
-     * palette (0x40FB30 -> 0x404190(0) when the desktop is above 8 bpp) */
-    if (op >= 0x70 && op <= 0x7C && op != 0x74 && op != 0x75) show_back();
     switch (op) {
     case 0x3C: h_bg(a[0]); return 0;
     case 0x3D: h_bg_erase(a[0]); return 0;
     case 0x3F: h_fill(a[0]); return 0;
     case 0x41: h_cg('H', a[0]); return 0;
     case 0x42: h_cg('V', a[0]); return 0;
-    case 0x43: h_chr(a[0], a[1] << 8 | a[2]); show_back(); return 0;
-    case 0x45: show_back(); return 0;                 /* 33 transition effects: instant for now */
+    case 0x43: h_chr(a[0], a[1] << 8 | a[2]); return 0;     /* drawn into the back buffer only */
+    case 0x44:                                         /* show: 0,0 at once (0x418BB0); 2,b character fade (approximated) */
+        if (a[0] == 2) return enqueue(ST_TRANS, 0, tr_duration(TR_DITHER4), TR_DITHER4, 0);
+        show_back(); return 0;
+    case 0x45: return in_effect(a[0]);
     case 0x61: vm.var[a[0]] = a[1]; return 0;         /* in messages */
     case 0x62: vm.var[a[0]] += a[1]; return 0;
     case 0x70: case 0x76: disp = disp_from = D_NORMAL; anim_dur = 0; return 0;   /* 0x40FB30 */
@@ -366,8 +463,9 @@ static int cmd(void *ctx, int op, const uint8_t *a) {
         int n = a[0], out = a[1], in = a[2], ms = 0;
         if (op == 0xBD && n == cur_bg) return 0;
         if (out != 0 && out != 0x0B && disp == D_DIM) { ms += enqueue(ST_ANIM, D_NORMAL, 300, 0, 0); ms += enqueue(ST_WAIT, 0, 200, 0, 0); }
+        if (out != 0xFF) ms += out_effect(out);
         ms += enqueue(ST_SCENE, 0, 0, op, n);
-        (void)in;
+        if (in != 0xFF) ms += in_effect(in);
         if (n != 0) ms += enqueue(ST_WAIT, 0, 1000, 0, 0);
         ms += enqueue(ST_ANIM, D_DIM, 300, 0, 0);
         return ms;

@@ -125,3 +125,32 @@ operation re-outputs the whole back buffer (`0x40FB30` → `0x404190(0)`).
 | `74` / `75` | save / restore the palette |
 | `B7 n` | wait n × 10 ms (messages only) |
 | `BD`/`BE`/`BF` `n out in` | change background / V CG / H CG (n = 0: black) with an out and an in transition, then wait 1 s and dim (`0x412C42`) |
+
+## 7. Showing the back buffer and transitions [verified unless noted]
+
+Drawing commands (`3C`, `41`/`42`, `43`) only draw into the back buffer
+(`0x43B630`). The front buffer (`0x43487C`) is what the window shows
+(`0x404190` just re-blits it). Palette commands change the colours of the
+front buffer; they do not copy anything. The back buffer reaches the front
+through:
+
+| Command | Effect |
+|---|---|
+| `44 00 00` | copy at once (`0x418BB0`) |
+| `44 02 b` | character fade using the character palettes (`0x4193A0` / `0x419820`) — approximated |
+| `45 n`, and the `in` byte of `BD`–`C0` | transition `0x41A180(n)` |
+| the `out` byte of `BD`–`C0` | transition to black `0x408EE0(n)`, then both buffers are cleared |
+
+Transitions used by the scripts (in / out counts over all 993 files):
+
+| n | Effect |
+|---|---|
+| 0 | in: black, copy, fade from black 800 ms. out: fade to black 800 ms |
+| 10 | 16 passes, pass k copies the pixels with x mod 16 = k; a visible step every 2 passes, 40 ms each |
+| 11 | at once |
+| 5, 12 | 4×4 ordered dither (offsets at `0x429FA0`), 16 passes, a visible step every 2 passes, 80 ms each |
+| 8 | wipe from the left: 16-pixel columns, each dithered in 16 steps, staggered by one step; 56 steps of 20 ms |
+| 31 | in: copy, then wait 40 ms. out: fade to black 3200 ms |
+| 3, 4, 9 | spiral / spiral wipe / shutter — approximated |
+
+Waits use `0x404000(t0, n)`: until GetTickCount − t0 > n × 10.
