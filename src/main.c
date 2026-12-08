@@ -76,13 +76,26 @@ static void glyph_to(uint32_t *dst, int g, int x, int y, uint32_t color) {
     }
 }
 
-/* palette 0xE5 white text, 0xE4 black shadow at (+2,+2), 0xE6 grey (0x403430) */
-static uint32_t text_color = 0xFFFFFFFF;
-static void glyph_cb(void *ctx, int g, int x, int y) {
+/* text colours 0xE4-0xEB (0x403430; 0xE6 is set twice, 127 then 159) */
+static const uint32_t TEXT_PAL[8] = {
+    0xFF000000, 0xFFFFFFFF, 0xFF9F9F9F, 0xFF3F3F3F, 0xFFFF0000, 0xFF007FFF, 0xFF00FF00, 0xFFFFFF00,
+};
+static uint32_t pal_text(int idx) { return idx >= 0xE4 && idx <= 0xEB ? TEXT_PAL[idx - 0xE4] : 0xFFFFFFFF; }
+/* 0x414540: per pixel the shadow at (+2,+2), then the pixel, rows top to bottom --
+ * the same as all shadows first */
+static void glyph_cb(void *ctx, int g, int x, int y, int colour, int shadow) {
     (void)ctx;
-    glyph_to(textl, g, x + 2, y + 2, 0xFF000000);
-    glyph_to(textl, g, x, y, text_color);
+    if (shadow >= 0) glyph_to(textl, g, x + 2, y + 2, pal_text(shadow));
+    if (colour >= 0) glyph_to(textl, g, x, y, pal_text(colour));
 }
+
+/* the five names of the hero (codes D1-F2), 6 glyph values each: from the
+ * system save LVNS3_99.SAV at 0xB4 (0x405060); these are the defaults on the CD */
+static uint16_t names[30] = {
+    0x69B, 0x672, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,  0x9EF, 0x6E0, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,
+    0x0AB, 0x0BB, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF,  0x05A, 0x06A, 0x064, 0x046, 0xFFFF, 0xFFFF,
+    0x0AB, 0x0BB, 0x0B5, 0x097, 0xFFFF, 0xFFFF,
+};
 
 static int chan(int state, int c, int is_text) {
     switch (state) {
@@ -608,7 +621,6 @@ static int cmd(void *ctx, int op, const uint8_t *a) {
     case 0xA7: audio_se_play(a[0], a[1] * 20); return 0;         /* with a fade-in */
     case 0xA3: { int ms = audio_se_remaining_ms(); return ms > 2000 ? 2000 : ms > 0 ? ms : 0; }
     case 0xA6: case 0xA8: audio_se_fadeout(1000); return 1000;
-    case 0xB7: return a[0] * 10;                       /* wait n*10 ms (0x403FA0) */
     case 0xBD: case 0xBE: case 0xBF: case 0xC0: {      /* scene change with transitions (0x412C42) */
         int n = a[0], out = a[1], in = a[2], ms = 0;
         if (op == 0xBD && n == cur_bg) return 0;
@@ -633,14 +645,14 @@ static int text_ctrl(void *ctx, int code, const uint8_t *a) { return cmd(ctx, co
 #define CHAR_MS 10
 #define TICK_US 15625
 #define ICON_MS 30
-static uint32_t next_after(uint32_t start) {          /* GetTickCount pacing, see docs */
+static uint32_t next_after(uint32_t start, int ms) {   /* GetTickCount pacing, see docs */
     uint64_t t0 = (uint64_t)start * 1000 / TICK_US, t = t0 + 1;
-    while ((t - t0) * TICK_US / 1000 <= CHAR_MS) t++;
+    while ((t - t0) * TICK_US / 1000 <= (uint64_t)ms) t++;
     return (uint32_t)((t * TICK_US + 999) / 1000);
 }
 
 enum { S_TYPE, S_WAIT, S_PAGE, S_CHOICE, S_SLEEP, S_END, S_PAUSE };
-static int state = S_END, instant;
+static int state = S_END;
 static uint32_t next_char, next_icon, sleep_until, pause_until;
 static int icon_on, icon_tick, icon_x, icon_y, icon_glyph;
 static uint32_t icon_save[26 * 26];
@@ -658,7 +670,7 @@ static void icon_area(int save) {
 }
 static void icon_show(int g, uint32_t now) {
     icon_glyph = g; icon_x = ts.x; icon_y = ts.y;
-    icon_area(1); glyph_cb(NULL, g, icon_x, icon_y);
+    icon_area(1); glyph_cb(NULL, g, icon_x, icon_y, 0xE5, 0xE4);
     icon_on = 1; icon_tick = 0; next_icon = now + ICON_MS;
 }
 static void icon_hide(void) { if (icon_on) icon_area(0); icon_on = 0; }
@@ -667,7 +679,7 @@ static void icon_update(uint32_t now) {
     while ((int32_t)(now - next_icon) >= 0) {
         next_icon += ICON_MS;
         icon_tick = (icon_tick + 1) & 7;
-        if ((icon_tick & 3) == 3) { if (icon_tick >= 4) glyph_cb(NULL, icon_glyph, icon_x, icon_y); else icon_area(0); }
+        if ((icon_tick & 3) == 3) { if (icon_tick >= 4) glyph_cb(NULL, icon_glyph, icon_x, icon_y, 0xE5, 0xE4); else icon_area(0); }
     }
 }
 
@@ -675,6 +687,7 @@ static void text_reset(void) {
     memset(textl, 0, sizeof textl);
     ts.x = ts.margin = TEXT_X; ts.y = TEXT_Y; ts.wrapped = 0;
     ts.glyph = glyph_cb; ts.ctrl = text_ctrl; ts.ctx = NULL;
+    ts.colour = 0xE5; ts.shadow = 0xE4; ts.speed = 1; ts.noskip = 0; ts.typing = 1; ts.names = names;
 }
 
 static int msg_ok(int m) { return msg_scn && msg_scn->nblocks >= 2 && m >= 0 && m < msg_scn->block[1].nentries; }
@@ -684,10 +697,9 @@ static void begin_message(int m, uint32_t now) {
     icon_hide();
     text_reset();
     if (disp == D_NORMAL && !anim_dur) disp = disp_from = D_DIM;   /* 0x4025C0 dims at once */
-    text_color = 0xFFFFFFFF;
     if (!msg_ok(m)) { state = S_END; snprintf(status, sizeof status, "missing message %d", m); return; }
     text_begin(&ts, msg_scn->block[1].entry[m], msg_scn->block[1].entry_len[m]);
-    state = S_TYPE; instant = 0; next_char = now;
+    state = S_TYPE; next_char = now;
 }
 
 static void draw_choices(void) {
@@ -695,7 +707,7 @@ static void draw_choices(void) {
     for (int y = choice_y0; y < H; y++) memset(textl + y * W, 0, W * 4);
     TextState save = ts;
     for (int i = 0; i < vm.nchoices; i++) {
-        text_color = i == choice_cur ? 0xFFFFFFFF : 0xFF9F9F9F;
+        ts.colour = i == choice_cur ? 0xE5 : 0xE6; ts.shadow = 0xE4;
         ts.x = ts.margin = TEXT_X; ts.y = choice_y0 + i * 30; ts.wrapped = 0;
         if (msg_ok(vm.choice_msg[i])) {
             text_begin(&ts, msg_scn->block[1].entry[vm.choice_msg[i]], msg_scn->block[1].entry_len[vm.choice_msg[i]]);
@@ -704,7 +716,6 @@ static void draw_choices(void) {
         }
     }
     ts = save;
-    text_color = 0xFFFFFFFF;
 }
 
 static void run_vm(uint32_t now);
@@ -718,9 +729,10 @@ static void after_text(uint32_t now) {               /* message finished */
 
 static void type_update(uint32_t now) {
     while (state == S_TYPE) {
-        if (!instant && (int32_t)(now - next_char) < 0) break;
-        int r = text_run(&ts, !instant);
-        if (r == TEXT_CHAR) { next_char = next_after(next_char); if ((int32_t)(now - next_char) > 100) next_char = now; continue; }
+        int slow = ts.typing && ts.speed > 0;            /* wait_ticks(v2) after each character */
+        if (slow && (int32_t)(now - next_char) < 0) break;
+        int r = text_run(&ts, slow);
+        if (r == TEXT_CHAR) { next_char = next_after(next_char, ts.speed * CHAR_MS); if ((int32_t)(now - next_char) > 100) next_char = now; continue; }
         if (r == TEXT_PAUSE) { state = S_PAUSE; pause_until = now + ts.pause_ms; break; }
         if (r == TEXT_WAIT) { state = S_WAIT; icon_show(0xFA - 1, now); }
         else if (r == TEXT_PAGE) { state = S_PAGE; icon_show(0xFD - 1, now); }
@@ -749,11 +761,11 @@ static void run_vm(uint32_t now) {
 
 static void press_a(uint32_t now) {
     switch (state) {
-    case S_TYPE: instant = 1; break;
+    case S_TYPE: if (!ts.noskip) ts.typing = 0; break;   /* 0x412299 */
     case S_WAIT: case S_PAGE:
         icon_hide();
         if (state == S_PAGE) { memset(textl, 0, sizeof textl); ts.x = ts.margin; ts.y = TEXT_Y; ts.wrapped = 0; }
-        state = S_TYPE; instant = 0; next_char = now;
+        state = S_TYPE; next_char = now;
         break;
     case S_CHOICE:
         vm_choose(&vm, choice_cur);
@@ -848,6 +860,33 @@ static int try_disc(const char *path) {
     return 1;
 }
 
+/* LVNS3_xx.SAV (0x405390): 9028 bytes; bytes 0xB3.. are plain + key[i % 179] + i,
+ * key = the first 179 bytes; u32 at 0x11C = byte sum of the plain file with it zeroed */
+static int sav_decode(uint8_t *d, size_t len) {
+    if (len != 9028) return 0;
+    uint32_t want = d[0x11C] | d[0x11D] << 8 | d[0x11E] << 16 | (uint32_t)d[0x11F] << 24, sum = 0;
+    for (size_t i = 0xB3; i < len; i++) d[i] = (uint8_t)(d[i] - d[i % 0xB3] - i);
+    d[0x11C] = d[0x11D] = d[0x11E] = d[0x11F] = 0;
+    for (size_t i = 0; i < len; i++) sum += d[i];
+    return sum == want;
+}
+
+static void load_names(const char *dir) {
+    size_t len = 0;
+    uint8_t *d = NULL;
+    char path[1024];
+    snprintf(path, sizeof path, "%s/LVNS3_99.SAV", dir);
+    FILE *f = fopen(path, "rb");
+    if (f) {
+        d = malloc(9028); len = fread(d, 1, 9028, f);
+        if (fgetc(f) != EOF) len = 0;
+        fclose(f);
+    } else if (use_disc) d = disc_read_file(&disc, "LVNS3_99.SAV", &len);
+    if (d && sav_decode(d, len))
+        for (int i = 0; i < 30; i++) names[i] = d[0xB4 + i * 2] | d[0xB5 + i * 2] << 8;
+    free(d);
+}
+
 static void open_data(const char *dir) {
     char path[1024], err[1400];
     use_disc = try_disc(dir);
@@ -860,6 +899,7 @@ static void open_data(const char *dir) {
         snprintf(path, sizeof path, "%s/LVNS3SCN.PAK", dir);
         if (pak_open(&scnpak, path) != 0) { snprintf(err, sizeof err, "Cannot open %s", path); fatal(err); }
     }
+    load_names(dir);
     size_t flen;
     font = pak_read_name(&dat, "KNJ_ALL.KNJ", &flen);
     if (!font) fatal("KNJ_ALL.KNJ not found in LVNS3DAT.PAK");
@@ -894,19 +934,35 @@ int main(int argc, char **argv) {
         SDL_FreeSurface(s);
         return r;
     }
+    /* test mode: toheart-nx DIR --msg SCN M OUT.bmp: message M of script SCN on black */
+    if (argc > 5 && strcmp(argv[2], "--msg") == 0) {
+        vm.host = (VmHost){ NULL, h_load_script, cmd, h_trace };
+        if (h_load_script(NULL, (int)strtol(argv[3], NULL, 16), &vm.scn) != 0) return 1;
+        disp = disp_from = D_NORMAL;
+        begin_message(atoi(argv[4]), 1000);
+        for (int k = 0; k < 50 && state != S_END; k++) {
+            ts.typing = 0; update(1000 + k * 5000);
+            if (state == S_WAIT || state == S_PAGE) { icon_hide(); if (state == S_PAGE) break; state = S_TYPE; }
+        }
+        present();
+        SDL_Surface *s = SDL_CreateRGBSurfaceFrom(fb, W, H, 32, W * 4, 0xFF0000, 0xFF00, 0xFF, 0);
+        int r = SDL_SaveBMP(s, argv[5]);
+        SDL_FreeSurface(s);
+        return r;
+    }
     /* test mode: toheart-nx DIR --shot OUT.bmp PRESSES  (choices take the first option) */
     if (argc > 4 && strcmp(argv[2], "--shot") == 0) {
         start_game();
         for (int i = atoi(argv[4]); i > 0 && state != S_END; i--) {
             uint32_t t = 1000;
-            for (int k = 0; k < 10000 && (state == S_TYPE || state == S_SLEEP || state == S_PAUSE); k++) { instant = 1; t += 5000; update(t); }
+            for (int k = 0; k < 10000 && (state == S_TYPE || state == S_SLEEP || state == S_PAUSE); k++) { ts.typing = 0; t += 5000; update(t); }
             press_a(t);
-            for (int k = 0; k < 10000 && (state == S_TYPE || state == S_SLEEP || state == S_PAUSE); k++) { instant = 1; t += 5000; update(t); }
+            for (int k = 0; k < 10000 && (state == S_TYPE || state == S_SLEEP || state == S_PAUSE); k++) { ts.typing = 0; t += 5000; update(t); }
             now_ms = t + 5000; steps_update(now_ms);
         }
         present();
         icon_hide();
-        printf("state %d scn %04X pos %d  %s | %s\n", state, vm.scn_id, vm.pos, status, last_trace);
+        printf("state %d scn %04X pos %d disp %d  %s | %s\n", state, vm.scn_id, vm.pos, disp, status, last_trace);
         SDL_Surface *s = SDL_CreateRGBSurfaceFrom(fb, W, H, 32, W * 4, 0xFF0000, 0xFF00, 0xFF, 0);
         int r = SDL_SaveBMP(s, argv[3]);
         SDL_FreeSurface(s);
