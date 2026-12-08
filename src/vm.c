@@ -171,6 +171,21 @@ int vm_run(Vm *vm) {
             else if (a[0] == 0xF1) vm->var[0xAE]++;
             else vm->var[0xAE] = a[0];
             break;
+        case 0x23: {                                   /* wait_ticks(n): until more than n*10 ms (GetTickCount) */
+            if (!a[0]) break;
+            int ms = (a[0] * 10 * 64 / 1000 + 1) * 1000 / 64;
+            vm->wait_ms = ms;
+            return VM_WAIT;
+        }
+        case 0x31: break;                              /* sets 0x43BDFC (skip-related) */
+        case 0x34: { int v = vm->var[a[0]] + a[1]; vm->var[a[0]] = (uint8_t)(v > 255 ? 255 : v); break; }   /* 0x40CB80 */
+        case 0x35: vm->var[a[0]] = vm->var[a[0]] <= a[1] ? 0 : (uint8_t)(vm->var[a[0]] - a[1]); break;
+        case 0x6C: break;                              /* argument skipped */
+        case 0x93: {                                   /* var a = random(0..b-1) (0x403860) */
+            vm->rnd = vm->rnd * 1103515245u + 12345u;
+            vm->var[a[0]] = a[1] ? (uint8_t)(((vm->rnd >> 16) & 0xFF) * a[1] >> 8) : 0;
+            break;
+        }
         case 0x55: vm->pos = next + (int8_t)a[0]; break;
         case 0x56: case 0x57: case 0x58: case 0x59: case 0x5A: case 0x5B: {
             int v = vm->var[a[0]], c = a[1], t;
@@ -196,9 +211,10 @@ int vm_run(Vm *vm) {
             if (a[2]) vm->var[a[0]] |= (uint8_t)(1 << (a[1] & 7));
             else vm->var[a[0]] &= (uint8_t)~(1 << (a[1] & 7));
             break;
-        case 0x69: case 0x6A: vm->msg = a[0]; return VM_MSG;
+        case 0x69: case 0x6A: vm->msg = a[0]; vm->msg_op = op; return VM_MSG;   /* 6A: show_back afterwards */
         default:                                       /* media / screen: handled by the engine */
-            if ((op >= 0x3C && op <= 0x4B) || (op >= 0x70 && op <= 0x7D) || (op >= 0x80 && op <= 0x88) || (op >= 0xA0 && op <= 0xA8)) {
+            if ((op >= 0x3C && op <= 0x4B) || (op >= 0x70 && op <= 0x7D) || (op >= 0x80 && op <= 0x88) || (op >= 0xA0 && op <= 0xA8) ||
+                op == 0x6B || op == 0x25 || (op >= 0x90 && op <= 0x9A)) {
                 int ms = vm->host.cmd(vm->host.ctx, op, a);
                 if (ms > 0) { vm->wait_ms = ms; return VM_WAIT; }
             }

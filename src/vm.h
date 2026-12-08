@@ -26,6 +26,8 @@ typedef struct {
     int ret_scn[2], ret_entry[2];
     /* result of the last stop */
     int msg;                    /* VM_MSG / VM_CHOICE: message index */
+    int msg_op;                 /* 0x69 keeps the text on screen, 0x6A shows the back buffer after it */
+    unsigned rnd;
     int wait_ms;
     int nchoices, choice_msg[VM_MAX_CHOICES], choice_target[VM_MAX_CHOICES], choice_slot[VM_MAX_CHOICES];
     int choice_kind;            /* 0x24 or 0x2B */

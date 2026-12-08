@@ -260,8 +260,30 @@ static void h_cg(int kind, int n) {
     compose();
 }
 
+/* The 8-bit original has room for two character palettes (indices 124-171 and
+ * 172-219): pal_cur[0/1] = character (id & 0xFF00) using each (0x43BE28 / 0x43BE2C),
+ * pal_old[] = the same before the current change (0x43B638 / 0x43B63C, set by
+ * 0x4218C0). A third character cannot be loaded and is not drawn (0x421560). */
+static int pal_cur[2] = {-1, -1}, pal_old[2] = {-1, -1};
+static void pal_mark(int keep) {                       /* 0x4218C0 */
+    if (keep) { pal_old[0] = pal_cur[0]; pal_old[1] = pal_cur[1]; }
+    else pal_old[0] = pal_old[1] = -1;
+}
+static int pal_take(int c) {
+    if (pal_cur[0] != -1 && pal_cur[0] == c) return 1;
+    if (pal_cur[1] != -1 && pal_cur[1] == c) return 1;
+    if (c == pal_old[0] && pal_cur[0] == -1) { pal_cur[0] = c; return 1; }
+    if (c == pal_old[1] && pal_cur[1] == -1) { pal_cur[1] = c; return 1; }
+    if (pal_old[0] == -1 && pal_cur[0] == -1) { pal_cur[0] = c; return 1; }
+    if (pal_old[1] == -1 && pal_cur[1] == -1) { pal_cur[1] = c; return 1; }
+    if (pal_cur[0] == -1) { pal_cur[0] = c; return 1; }
+    if (pal_cur[1] == -1) { pal_cur[1] = c; return 1; }
+    return 0;
+}
+
 static void h_chr(int slot, int id) {                 /* 0x421560 */
     if ((id & 0xFF) == 0xFF) return;
+    if (!pal_take(id & 0xFF00)) { snprintf(last_trace, sizeof last_trace, "no palette for C%04X", id); return; }
     slot %= 6;
     slots[slot].id = id;
     slots[slot].order = ++slot_order;
@@ -272,7 +294,8 @@ static void h_trace(void *ctx, const char *m) { (void)ctx; snprintf(last_trace, 
 
 /* ---------------- display steps (fades, waits, scene changes) ---------------- */
 
-enum { ST_ANIM, ST_WAIT, ST_SCENE, ST_TRANS, ST_SET, ST_CLEAR, ST_MUSIC };
+enum { ST_ANIM, ST_WAIT, ST_SCENE, ST_TRANS, ST_SET, ST_CLEAR, ST_MUSIC, ST_ACT };
+enum { ACT_SHOWBACK, ACT_ERASE, ACT_CHR, ACT_PALMARK };
 typedef struct { int kind, to, dur, op, n; } Step;
 static Step q[32];
 static int qh, qt, q_started;
@@ -283,17 +306,18 @@ static int enqueue(int kind, int to, int dur, int op, int n) {
     return dur;
 }
 
-static void show_back(void) { memcpy(screen, back, sizeof screen); }   /* 0x418BB0 */
 
 /* ---------------- transitions (0x41A180 in, 0x408EE0 out) ----------------
  * Each effect copies part of a source image (the back buffer, or black for the
  * out effects) into the screen in passes, waiting between visible steps with
  * GetTickCount (0x404000: until more than n*10 ms have passed; the clock steps
  * every 15.625 ms, so 40 ms -> 46.9, 80 -> 93.8, 20 -> 31.3). */
+enum { TR_INSTANT_R = 100 };
 enum { TR_INSTANT, TR_COL16, TR_DITHER4, TR_WIPE_L, TR_WIPE_R, TR_DIAMOND, TR_DIAMOND_SWEEP, TR_STRETCH, TR_SQUASH };
 static const uint16_t DITHER[16] = {0, 1282, 2, 1280, 641, 1923, 643, 1921, 1, 1283, 3, 1281, 640, 1922, 642, 1920}; /* 0x429FA0 */
 static uint32_t black_buf[W * H];
 static int tr_kind, tr_pass, tr_src;                   /* tr_src: 0 back, 1 black */
+static int tr_x0 = 0, tr_x1 = 640;                     /* region of TR_DITHER4 (0x419820: one 320 px slot) */
 
 static void tr_info(int kind, int *npass, int *per_step, int *step_ms);
 /* first: passes drawn before the first visible step (default: per_step) */
@@ -387,7 +411,10 @@ static void tr_apply(int kind, int k, const uint32_t *src) {
     case TR_COL16:
         for (int y = 0; y < H; y++) for (int x = k; x < W; x += 16) screen[y * W + x] = src[y * W + x];
         break;
-    case TR_DITHER4: cell_copy(src, 0, W, k); break;
+    case TR_DITHER4: cell_copy(src, tr_x0, tr_x1, k); break;
+    case TR_INSTANT_R:
+        for (int y = 0; y < H; y++) memcpy(&screen[y * W + tr_x0], &src[y * W + tr_x0], (tr_x1 - tr_x0) * 4);
+        break;
     case TR_WIPE_L: case TR_WIPE_R:
         for (int j = 0; j < 16; j++) {
             int x0 = (k - j) * 16;
@@ -508,10 +535,28 @@ static int mus_scene(int *act, int *n) {
     return ms;
 }
 
+static int shown_bg = 0xFF, shown_v = 0xFF, shown_h = 0xFF;   /* 0x434D4A / 4C / 4D, 0xFF after an out effect */
+
 static void scene_load(int op, int n) {               /* BD/BE/BF/C0 load part */
+    if (op == 0xBD || op == 0xBE) shown_bg = n; else if (op == 0xBF) shown_v = n; else shown_h = n;
     if (op == 0xBD) h_bg(n);
     else if (op == 0xBE) h_cg('V', n);
     else h_cg('H', n);
+}
+
+/* step region: 0 = whole screen, 1..3 = the 320 px column of slot n-1 (0x429FC8: 0, 320, 160) */
+static void tr_region(int r) {
+    if (r <= 0) { tr_x0 = 0; tr_x1 = W; }
+    else { tr_x0 = POS_X[(r - 1) % 3]; tr_x1 = tr_x0 + 320; }
+}
+
+static void do_act(int act, int a, int b) {
+    switch (act) {
+    case ACT_SHOWBACK: memcpy(screen, back, sizeof screen); break;
+    case ACT_ERASE: h_bg_erase(a); break;
+    case ACT_CHR: h_chr(a, b); break;
+    case ACT_PALMARK: pal_mark(a); break;
+    }
 }
 
 static void steps_update(uint32_t now) {
@@ -524,8 +569,9 @@ static void steps_update(uint32_t now) {
             } else if (st->kind == ST_SCENE) scene_load(st->op, st->n);
             else if (st->kind == ST_MUSIC) mus_do(st->to, st->n, 1);
             else if (st->kind == ST_SET) { disp = disp_from = st->to; anim_dur = 0; }
-            else if (st->kind == ST_CLEAR) { clear_slots(); fill(clean, rgb(0,0,0)); fill(back, rgb(0,0,0)); fill(screen, rgb(0,0,0)); }
-            else if (st->kind == ST_TRANS) { tr_kind = st->op; tr_src = st->n; tr_pass = 0; }
+            else if (st->kind == ST_CLEAR) { clear_slots(); pal_cur[0] = pal_cur[1] = -1; shown_bg = shown_v = shown_h = 0xFF; fill(clean, rgb(0,0,0)); fill(back, rgb(0,0,0)); fill(screen, rgb(0,0,0)); }
+            else if (st->kind == ST_TRANS) { tr_kind = st->op; tr_src = st->n; tr_pass = 0; tr_region(st->to); }
+            else if (st->kind == ST_ACT) do_act(st->to, st->op, st->n);
         }
         if (st->kind == ST_TRANS) {
             int target = tr_target(tr_kind, now - q_start);
@@ -543,9 +589,10 @@ static void steps_finish(void) {                       /* jump to the end of eve
         Step *st = &q[qh];
         if (!q_started && st->kind == ST_SCENE) scene_load(st->op, st->n);
         if (!q_started && st->kind == ST_MUSIC) mus_do(st->to, st->n, 1);
-        if (!q_started && st->kind == ST_CLEAR) { clear_slots(); fill(clean, rgb(0,0,0)); fill(back, rgb(0,0,0)); fill(screen, rgb(0,0,0)); }
+        if (!q_started && st->kind == ST_ACT) do_act(st->to, st->op, st->n);
+        if (!q_started && st->kind == ST_CLEAR) { clear_slots(); pal_cur[0] = pal_cur[1] = -1; shown_bg = shown_v = shown_h = 0xFF; fill(clean, rgb(0,0,0)); fill(back, rgb(0,0,0)); fill(screen, rgb(0,0,0)); }
         if (st->kind == ST_TRANS) {
-            if (!q_started) { tr_kind = st->op; tr_src = st->n; tr_pass = 0; }
+            if (!q_started) { tr_kind = st->op; tr_src = st->n; tr_pass = 0; tr_region(st->to); }
             int np, per, sm, f; tr_info2(tr_kind, &np, &per, &sm, &f);
             while (tr_pass < np) tr_apply(tr_kind, tr_pass++, tr_src ? black_buf : back);
         }
@@ -557,6 +604,82 @@ static void steps_finish(void) {                       /* jump to the end of eve
 
 #define FADE_MS(n) ((n) * 800)                        /* 0x40F550 etc.: n*25*32 ms */
 
+/* 0x4193A0 (b = 0, whole screen) / 0x419820 (slot b-1): 4x4 dither of the back
+ * buffer in 16 passes; the wait (4) is doubled on true colour and only odd passes
+ * are shown -> 8 steps of 93.75 ms. The 8-bit original also cross-fades the two
+ * character palettes when a palette changed hands; with true colour each sprite
+ * keeps its own colours, so only the dither is done. */
+static int chr_fade(int b) {
+    return enqueue(ST_TRANS, b, tr_duration(TR_DITHER4), TR_DITHER4, 0);
+}
+
+static int slot_id(int s) { return slots[s % 6].id < 0 ? 0xFFFF : slots[s % 6].id; }
+
+/* C1 / C2 / C3 slot|0x80 hi lo: change a character inside a message (0x412DB5).
+ * C1 replaces the one in the slot, C2 draws over it, C3 clears all of them first.
+ * 0x80 in the slot byte: dissolve the whole screen instead of the slot's column. */
+static int msg_chr(int op, const uint8_t *a) {
+    int slot = a[0] & 15, whole = a[0] & 0x80, id = a[1] << 8 | a[2], ms = 0;
+    int old = slot_id(slot);
+    pal_mark(1);                                       /* the queue is empty here */
+    if (op != 0xC3 && old == id) return 0;
+    enqueue(ST_ACT, ACT_SHOWBACK, 0, 0, 0);
+    if (disp == D_DIM) ms += enqueue(ST_ANIM, D_NORMAL, 300, 0, 0);       /* pal_undim */
+    ms += enqueue(ST_WAIT, 0, 200, 0, 0);
+    int changes = id != 0xFFFF && old != 0xFFFF && (old >> 8) != (id >> 8);
+    if (op == 0xC3) {
+        whole = 0x80;
+        enqueue(ST_ACT, ACT_ERASE, 0, 0, 0);
+        if (changes) { ms += chr_fade(0); enqueue(ST_ACT, ACT_PALMARK, 0, 0, 0); }
+    } else if (op == 0xC1) {
+        enqueue(ST_ACT, ACT_ERASE, 0, slot + 1, 0);
+        if (changes) { ms += chr_fade(slot + 1); enqueue(ST_ACT, ACT_PALMARK, 0, 0, 0); }
+    }
+    enqueue(ST_ACT, ACT_CHR, 0, slot, id);
+    ms += chr_fade(whole ? 0 : slot + 1);
+    if (a[2] != 0xFF) ms += enqueue(ST_WAIT, 0, 500, 0, 0);
+    ms += enqueue(ST_ANIM, D_DIM, 300, 0, 0);
+    enqueue(ST_ACT, ACT_PALMARK, 0, 0, 0);
+    return ms;
+}
+
+/* C5 / C6 {slot hi lo} x 3: up to three characters at once (0x413090) */
+static int msg_chr3(int op, const uint8_t *a) {
+    int ms = 0;
+    pal_mark(1);                                       /* the queue is empty here */
+    enqueue(ST_ACT, ACT_SHOWBACK, 0, 0, 0);
+    if (disp == D_DIM) ms += enqueue(ST_ANIM, D_NORMAL, 300, 0, 0);
+    ms += enqueue(ST_WAIT, 0, 200, 0, 0);
+    enqueue(ST_ACT, ACT_ERASE, 0, 0, 0);
+    if (op == 0xC5) {
+        ms += chr_fade(0);
+        for (int i = 0; i < 3; i++) {
+            const uint8_t *e = a + i * 3;
+            enqueue(ST_ACT, ACT_CHR, 0, e[0] & 15, e[1] << 8 | e[2]);
+            ms += chr_fade(e[0] & 0x80 ? 0 : (e[0] & 15) + 1);
+        }
+    } else {
+        /* characters whose palette is already on screen first, then the rest */
+        int done[3] = {0, 0, 0}, more = 0;
+        for (int i = 0; i < 3; i++) {
+            const uint8_t *e = a + i * 3;
+            int c = e[1] << 8 & 0xFF00;
+            if (c == pal_old[0] || c == pal_old[1]) { enqueue(ST_ACT, ACT_CHR, 0, e[0] & 15, e[1] << 8 | e[2]); done[i] = 1; }
+        }
+        ms += chr_fade(0);
+        enqueue(ST_ACT, ACT_PALMARK, 0, 1, 0);
+        for (int i = 0; i < 3; i++) {
+            const uint8_t *e = a + i * 3;
+            if (e[2] != 0xFF && !done[i]) { more = 1; enqueue(ST_ACT, ACT_CHR, 0, e[0] & 15, e[1] << 8 | e[2]); }
+        }
+        if (more) ms += chr_fade(0);
+    }
+    ms += enqueue(ST_WAIT, 0, 500, 0, 0);
+    ms += enqueue(ST_ANIM, D_DIM, 300, 0, 0);
+    enqueue(ST_ACT, ACT_PALMARK, 0, 0, 0);
+    return ms;
+}
+
 /* one media/screen opcode, from the bytecode or from a message */
 static int cmd(void *ctx, int op, const uint8_t *a) {
     (void)ctx;
@@ -567,10 +690,16 @@ static int cmd(void *ctx, int op, const uint8_t *a) {
     case 0x41: h_cg('H', a[0]); return 0;
     case 0x42: h_cg('V', a[0]); return 0;
     case 0x43: h_chr(a[0], a[1] << 8 | a[2]); return 0;     /* drawn into the back buffer only */
-    case 0x44:                                         /* show: 0,0 at once (0x418BB0); 2,b character fade (approximated) */
-        if (a[0] == 2) return enqueue(ST_TRANS, 0, tr_duration(TR_DITHER4), TR_DITHER4, 0);
-        show_back(); return 0;
+    case 0x44:                                         /* show (0x40D0..., 0x41242A) */
+        if (a[0] == 0) {                               /* 0x418BB0 at once / 0x418C10 one slot at once */
+            if (a[1] == 0) { enqueue(ST_ACT, ACT_SHOWBACK, 0, 0, 0); return 0; }
+            enqueue(ST_TRANS, a[1], 0, TR_INSTANT_R, 0); return 0;
+        }
+        if (a[0] == 2) return chr_fade(a[1]);         /* 0x4193A0 / 0x419820: dither, 4 ticks x2 */
+        enqueue(ST_ACT, ACT_SHOWBACK, 0, 0, 0); return 0;   /* 1, 3: not used by the scripts */
     case 0x45: return in_effect(a[0]);
+    case 0x6B: memset(textl, 0, sizeof textl); enqueue(ST_ACT, ACT_SHOWBACK, 0, 0, 0); return 0;   /* 0x418BB0 */
+    case 0x40: return out_effect(a[0]);                /* 0x408EE0 */
     case 0x61: vm.var[a[0]] = a[1]; return 0;         /* in messages */
     case 0x62: vm.var[a[0]] += a[1]; return 0;
     case 0x70: case 0x76: disp = disp_from = D_NORMAL; anim_dur = 0; return 0;   /* 0x40FB30 */
@@ -623,13 +752,36 @@ static int cmd(void *ctx, int op, const uint8_t *a) {
     case 0xA6: case 0xA8: audio_se_fadeout(1000); return 1000;
     case 0xBD: case 0xBE: case 0xBF: case 0xC0: {      /* scene change with transitions (0x412C42) */
         int n = a[0], out = a[1], in = a[2], ms = 0;
-        if (op == 0xBD && n == cur_bg) return 0;
-        if (out != 0 && out != 0x0B && disp == D_DIM) { ms += enqueue(ST_ANIM, D_NORMAL, 300, 0, 0); ms += enqueue(ST_WAIT, 0, 200, 0, 0); }
+        /* nothing if it is already shown (0x434D4A / 4C / 4D; BE always runs) */
+        if ((op == 0xBD && n == shown_bg) || (op == 0xBF && n == shown_v) || (op == 0xC0 && n == shown_h)) return 0;
+        enqueue(ST_ACT, ACT_SHOWBACK, 0, 0, 0);
+        if (out != 0 && out != 0x0B) {                 /* pal_undim, then 200 ms either way */
+            if (disp == D_DIM) ms += enqueue(ST_ANIM, D_NORMAL, 300, 0, 0);
+            ms += enqueue(ST_WAIT, 0, 200, 0, 0);
+        }
         if (out != 0xFF) ms += out_effect(out);
         ms += enqueue(ST_SCENE, 0, 0, op, n);
         { int act, mn, w = mus_scene(&act, &mn); if (act != MUS_NONE) ms += enqueue(ST_MUSIC, act, w, 0, mn); }
         if (in != 0xFF) ms += in_effect(in);
         if (n != 0) ms += enqueue(ST_WAIT, 0, 1000, 0, 0);
+        ms += enqueue(ST_ANIM, D_DIM, 300, 0, 0);
+        return ms;
+    }
+    case 0xC1: case 0xC2: case 0xC3: return msg_chr(op, a);
+    case 0xC5: case 0xC6: return msg_chr3(op, a);
+    case 0xC4: {                                       /* slot hi lo bg out in: background and character (0x412F60) */
+        int out = a[4], in = a[5], ms = 0;
+        enqueue(ST_ACT, ACT_SHOWBACK, 0, 0, 0);
+        if (out != 0 && out != 0x0B) {
+            if (disp == D_DIM) ms += enqueue(ST_ANIM, D_NORMAL, 300, 0, 0);
+            ms += enqueue(ST_WAIT, 0, 200, 0, 0);
+        }
+        if (out != 0xFF) ms += out_effect(out);
+        ms += enqueue(ST_SCENE, 0, 0, 0xBD, a[3]);
+        enqueue(ST_ACT, ACT_CHR, 0, a[0], a[1] << 8 | a[2]);
+        { int act, mn, w = mus_scene(&act, &mn); if (act != MUS_NONE) ms += enqueue(ST_MUSIC, act, w, 0, mn); }
+        if (in != 0xFF) ms += in_effect(in);
+        ms += enqueue(ST_WAIT, 0, 1000, 0, 0);
         ms += enqueue(ST_ANIM, D_DIM, 300, 0, 0);
         return ms;
     }
@@ -723,7 +875,7 @@ static void run_vm(uint32_t now);
 static void after_text(uint32_t now) {               /* message finished */
     if (state == S_CHOICE) return;
     icon_hide();
-    memset(textl, 0, sizeof textl);
+    if (vm.msg_op != 0x69) { memset(textl, 0, sizeof textl); memcpy(screen, back, sizeof screen); }   /* 0x418BB0 */
     run_vm(now);
 }
 
