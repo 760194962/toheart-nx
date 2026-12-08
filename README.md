@@ -15,14 +15,16 @@ messages with the original layout, typing speed and wait icons, both kinds of ch
 | Part | State |
 |---|---|
 | Archives, images, font, text layout, typing, wait icons | done |
-| Script interpreter: variables, conditions, jumps, calls, day changes | done |
-| Backgrounds, CGs, character sprites | done (positions/palettes from the EXE) |
-| Choices (normal and place selection) | done (look approximate) |
-| Screen transitions | done (a few approximated) |
-| Calendar / clock animations | not yet (only the date/time variables change) |
-| Reading the CD image (.cue/.bin): data track + CD-DA | done |
-| CD music, sound effects | done |
-| Right-click menu, save/load, title screen, album | not yet |
+| Message codes: names, colours, speed, positions, character changes (C1-C6), quake, zoom, filters, weather | done |
+| Script interpreter, variables (incl. 34/35 affection), waits, day/time | done |
+| Calendar page-turn and clock animations | done |
+| Backgrounds, CGs, characters (two character palettes as in the 8-bit original) | done |
+| Transitions (all the scripts use) | done |
+| CD music (from the disc image), sound effects | done |
+| Saves: LVNS3_00..04.SAV, the same files as the PC version (load and save) | done |
+| Right-click menu: hide text, load, save, font change, end | done; scenario replay, name change, album, previous choice, affection check not yet |
+| Title | approximate (TITLE.LF2, 続きから / 初めから); Leaf logo, opening, おまけ not yet |
+| Name entry, endings / staff roll (94/95), album | not yet |
 
 ## Testing
 
@@ -49,7 +51,8 @@ run it, or run `toheart-nx.exe <folder or .cue>`.
 | Action | Switch | PC |
 |---|---|---|
 | next line / page, confirm | A, touch | Enter, Space, Z, left click |
-| move in a choice | D-pad up / down | ↑ / ↓ |
+| move in a choice or menu | D-pad up / down | ↑ / ↓ |
+| menu (save, load, …) / back | B or X | right click, X, Backspace |
 | info bar on/off | Y | F1 |
 | quit | + | Esc |
 

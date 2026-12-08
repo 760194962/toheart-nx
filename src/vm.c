@@ -67,6 +67,13 @@ int vm_start(Vm *vm, int scn_id, int entry) {
 
 void vm_free(Vm *vm) { scn_free(&vm->scn); }
 
+/* continue a saved game: script id at byte position pos of its code block (0x40FD10) */
+int vm_resume(Vm *vm, int scn_id, int pos) {
+    if (load(vm, scn_id, 1) != 0) return -1;
+    vm->pos = pos;
+    return 0;
+}
+
 void vm_choose(Vm *vm, int i) {
     if (i < 0 || i >= vm->nchoices) i = 0;
     if (vm->choice_kind == 0x24) vm->var[0x90] = (uint8_t)i;           /* 0x434DF0 */
@@ -198,7 +205,7 @@ int vm_run(Vm *vm) {
             if (a[2]) vm->var[a[0]] |= (uint8_t)(1 << (a[1] & 7));
             else vm->var[a[0]] &= (uint8_t)~(1 << (a[1] & 7));
             break;
-        case 0x69: case 0x6A: vm->msg = a[0]; vm->msg_op = op; return VM_MSG;   /* 6A: show_back afterwards */
+        case 0x69: case 0x6A: vm->msg = a[0]; vm->msg_op = op; vm->op_pos = next - len; return VM_MSG;   /* 6A: show_back afterwards */
         default:                                       /* media / screen: handled by the engine */
             if ((op >= 0x3C && op <= 0x4B) || (op >= 0x70 && op <= 0x7D) || (op >= 0x80 && op <= 0x88) || (op >= 0xA0 && op <= 0xA8) ||
                 op == 0x6B || op == 0x25 || op == 0x32 || op == 0x33 || (op >= 0x90 && op <= 0x9A)) {

@@ -26,7 +26,8 @@ typedef struct {
     int ret_scn[2], ret_entry[2];
     /* result of the last stop */
     int msg;                    /* VM_MSG / VM_CHOICE: message index */
-    int msg_op;                 /* 0x69 keeps the text on screen, 0x6A shows the back buffer after it */
+    int msg_op;
+    int op_pos;                 /* position of the message opcode (saved as 0x434D3E) */                 /* 0x69 keeps the text on screen, 0x6A shows the back buffer after it */
     unsigned rnd;
     int wait_ms;
     int nchoices, choice_msg[VM_MAX_CHOICES], choice_target[VM_MAX_CHOICES], choice_slot[VM_MAX_CHOICES];
@@ -37,6 +38,7 @@ typedef struct {
 int  vm_start(Vm *vm, int scn_id, int entry);
 /* Runs until something needs the engine; returns VM_MSG/VM_CHOICE/VM_WAIT/VM_END/VM_ERROR. */
 int  vm_run(Vm *vm);
+int  vm_resume(Vm *vm, int scn_id, int pos);
 void vm_choose(Vm *vm, int index);   /* answer a VM_CHOICE */
 void vm_free(Vm *vm);
 

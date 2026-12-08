@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <math.h>
+#include <time.h>
 #include <string.h>
 #include <strings.h>
 #include <dirent.h>
@@ -266,8 +267,10 @@ static int h_load_script(void *ctx, int id, Scn *out) {
     return r;
 }
 
+static int shown_bg = 0xFF, shown_v = 0xFF, shown_h = 0xFF;   /* 0x434D4A / 4C / 4D, 0xFF after an out effect */
 static void h_bg(int n) {                             /* 0x405930 */
     clear_slots();
+    shown_bg = n;
     filter = filter_next; filter_next = 0;
     switch (n) {
     case 0x00: fill(clean, rgb(0, 0, 0)); break;
@@ -316,6 +319,7 @@ static void h_fill(int c) {                             /* 0x405DD0, shown at on
 
 static void h_cg(int kind, int n) {
     filter = filter_next; filter_next = 0;
+    if (kind == 'V') shown_v = n; else shown_h = n;
     char name[16];
     snprintf(name, sizeof name, "%c%02X.LF2", kind, n);
     clear_slots();
@@ -605,8 +609,6 @@ static int mus_scene(int *act, int *n) {
     mus_queue = 0;
     return ms;
 }
-
-static int shown_bg = 0xFF, shown_v = 0xFF, shown_h = 0xFF;   /* 0x434D4A / 4C / 4D, 0xFF after an out effect */
 
 static void weather_set(int n);
 static int weather_next;
@@ -977,6 +979,8 @@ static int time_set(int n) {
  * pictures are bytes in LVNS3.EXE (0x427AC0: 8 x 16x16, 0x4282C0: 8 x 8x8),
  * read from the EXE on the disc or in the folder. Weather ends at the next
  * scene change unless one is queued with F7 / 4B. */
+static uint8_t *exe;
+static size_t exe_len;
 static int weather, weather_on = 1;      /* 0x434D30, 0x434E29, 0x43CA30 */
 static int wx[60], wy[60], wframe;
 static uint32_t wtick;
@@ -1003,8 +1007,8 @@ static void load_exe_bits(const char *dir) {
         memcpy(petal16, d + 0x25AC0, sizeof petal16);
         memcpy(petal8, d + 0x262C0, sizeof petal8);
         have_petals = 1;
-    }
-    free(d);
+        exe = d; exe_len = len;                        /* kept for the menu texts */
+    } else free(d);
 }
 
 static void weather_set(int n) {                       /* 0x415F70 */
@@ -1290,10 +1294,14 @@ static void text_reset(void) {
     ts.colour = 0xE5; ts.shadow = 0xE4; ts.speed = 1; ts.noskip = 0; ts.typing = 1; ts.names = names;
 }
 
+static int menu_key(int act);
+static void title_open(void);
 static int msg_ok(int m) { return msg_scn && msg_scn->nblocks >= 2 && m >= 0 && m < msg_scn->block[1].nentries; }
 
+static void gs_snapshot(void);
 static void begin_message(int m, uint32_t now) {
     msg_scn = &vm.scn;
+    gs_snapshot();                                     /* 0x40FCB0: what a save holds */
     icon_hide();
     text_reset();
     if (disp == D_NORMAL && !anim_dur) disp = disp_from = D_DIM;   /* 0x4025C0 dims at once */
@@ -1354,7 +1362,7 @@ static void run_vm(uint32_t now) {
         begin_message(vm.msg, now);
         break;
     case VM_WAIT: state = S_SLEEP; sleep_until = now + vm.wait_ms; break;
-    case VM_END: state = S_END; snprintf(status, sizeof status, "END"); break;
+    case VM_END: title_open(); break;
     default: state = S_END; snprintf(status, sizeof status, "ERROR: %s", vm.error); break;
     }
 }
@@ -1506,7 +1514,259 @@ static void open_data(const char *dir) {
     chr_pal = pak_read_name(&dat, "CHR_PAL.DAT", &chr_pal_len);
 }
 
+
+/* ---------------- game state, saves, menus, title ----------------
+ * A save is the game-state block of LVNS3.EXE (0x434C40, 9028 bytes) as it was
+ * when the current message began (0x40FCB0), encrypted (0x405300). Offsets: 0xB4
+ * names, 0xF0 weather, 0xF2 character draw order[6], 0xFE script position (the
+ * message opcode), 0x100 script, 0x102 music, 0x103 sound effect, 0x10A..0x10D
+ * background / V CG / H CG, 0x10E characters[6], 0x11A colour filter, 0x120
+ * variables (0x1B2.. the save time), 0x1BA "not a normal save". Loading follows
+ * 0x40FD10. Saves are LVNS3_00..04.SAV beside the data, the same files as the PC
+ * version's. */
+static char save_dir[1024] = ".";
+static uint8_t gs_snap[9028], gs_extra[0x5E];          /* extra: flags past variable 0xFF (0x220..0x27D) */
+static int gs_have;
+
+static void put16(uint8_t *p, int v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static int get16(const uint8_t *p) { return p[0] | p[1] << 8; }
+
+static void gs_snapshot(void) {
+    uint8_t *g = gs_snap;
+    memset(g, 0, sizeof gs_snap);
+    for (int i = 0; i < 30; i++) put16(g + 0xB4 + i * 2, names[i]);
+    g[0xF0] = (uint8_t)weather;
+    for (int s = 0; s < 6; s++) {                      /* rank of each character in drawing order */
+        int r = 0xFFFF;
+        if (slots[s].id >= 0) { r = 0; for (int t = 0; t < 6; t++) if (slots[t].id >= 0 && slots[t].order < slots[s].order) r++; }
+        put16(g + 0xF2 + s * 2, r);
+    }
+    put16(g + 0xFE, vm.op_pos); put16(g + 0x100, vm.scn_id);
+    g[0x102] = (uint8_t)mus_cur; g[0x103] = (uint8_t)se_cur;
+    g[0x10A] = (uint8_t)shown_bg; g[0x10B] = (uint8_t)shown_bg; g[0x10C] = (uint8_t)shown_v; g[0x10D] = (uint8_t)shown_h;
+    for (int s = 0; s < 6; s++) put16(g + 0x10E + s * 2, slot_id(s));
+    g[0x11A] = (uint8_t)filter;
+    memcpy(g + 0x120, vm.var, 256);
+    memcpy(g + 0x220, gs_extra, sizeof gs_extra);
+    gs_have = 1;
+}
+
+static void sav_encode(uint8_t *d) {                    /* 0x405300 */
+    uint32_t sum = 0;
+    for (int i = 0; i < 0xB3; i++) d[i] = (uint8_t)wrnd();
+    d[0x2343] = (uint8_t)wrnd();
+    d[0x11C] = d[0x11D] = d[0x11E] = d[0x11F] = 0;
+    for (int i = 0; i < 9028; i++) sum += d[i];
+    for (int i = 0xB3; i < 9028; i++) d[i] = (uint8_t)(d[i] + d[i % 0xB3] + i);
+    d[0x11C] = (uint8_t)sum; d[0x11D] = (uint8_t)(sum >> 8); d[0x11E] = (uint8_t)(sum >> 16); d[0x11F] = (uint8_t)(sum >> 24);
+}
+
+static int sav_read(int slot, uint8_t *d) {
+    char path[1100];
+    snprintf(path, sizeof path, "%s/LVNS3_%02d.SAV", save_dir, slot);
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    size_t n = fread(d, 1, 9028, f);
+    int extra = fgetc(f) != EOF;
+    fclose(f);
+    return n == 9028 && !extra && sav_decode(d, 9028) && !d[0x1BA];
+}
+
+static int game_save(int slot) {                        /* 0x405220 */
+    if (!gs_have) return -1;
+    uint8_t d[9028];
+    memcpy(d, gs_snap, sizeof d);
+    time_t t = time(NULL); struct tm *tm = localtime(&t);
+    put16(d + 0x1B2, tm->tm_year + 1900);
+    d[0x1B4] = (uint8_t)(tm->tm_mon + 1); d[0x1B5] = (uint8_t)tm->tm_mday;
+    d[0x1B6] = (uint8_t)tm->tm_hour; d[0x1B7] = (uint8_t)tm->tm_min; d[0x1B8] = (uint8_t)tm->tm_sec;
+    sav_encode(d);
+    char path[1100];
+    snprintf(path, sizeof path, "%s/LVNS3_%02d.SAV", save_dir, slot);
+    FILE *f = fopen(path, "wb");
+    if (!f) return -1;
+    int ok = fwrite(d, 1, 9028, f) == 9028;
+    fclose(f);
+    return ok ? 0 : -1;
+}
+
+static void run_vm(uint32_t now);
+static int game_load(int slot) {                        /* 0x40FD10 */
+    uint8_t g[9028];
+    if (!sav_read(slot, g)) return -1;
+    qh = qt = 0; q_started = 0;
+    audio_music_stop(); mus_cur = 0xFF; mus_state = 0; mus_queue = 0;
+    audio_se_unload(); se_cur = 0xFF;
+    weather = 0; weather_next = 0; filter = filter_next = 0;
+    clear_slots(); pal_cur[0] = pal_cur[1] = pal_old[0] = pal_old[1] = -1;
+    fill(clean, rgb(0, 0, 0)); fill(back, rgb(0, 0, 0)); fill(screen, rgb(0, 0, 0)); memset(textl, 0, sizeof textl);
+    for (int i = 0; i < 30; i++) names[i] = (uint16_t)get16(g + 0xB4 + i * 2);
+    if (vm_resume(&vm, get16(g + 0x100), get16(g + 0xFE)) != 0) return -1;
+    memcpy(vm.var, g + 0x120, 210);                    /* variables 0..0xD1 */
+    memcpy(vm.var + 0xDE, g + 0x1FE, 0x22);            /* flags (0x434E3E, 128 bytes) */
+    memcpy(gs_extra, g + 0x220, sizeof gs_extra);
+    shown_bg = shown_v = shown_h = 0xFF;
+    if (g[0x102] != 0xFF) mus_play(g[0x102], 1);
+    if (g[0x10A] != 0xFF) { h_bg(g[0x10B]); shown_bg = g[0x10B]; }
+    else if (g[0x10C] != 0xFF) { h_cg('V', g[0x10C]); shown_v = g[0x10C]; }
+    else if (g[0x10D] != 0xFF) { h_cg('H', g[0x10D]); shown_h = g[0x10D]; }
+    for (int l = 0; l < 6; l++)
+        for (int s = 0; s < 6; s++)
+            if (get16(g + 0xF2 + s * 2) == l && get16(g + 0x10E + s * 2) != 0xFFFF) h_chr(s, get16(g + 0x10E + s * 2));
+    if (g[0x103] != 0xFF) se_load(g[0x103]);
+    if (g[0x11A]) { filter = g[0x11A]; compose(); }
+    weather_set(g[0xF0]);
+    disp = disp_from = D_BLACK;
+    in_effect(0);                                       /* fade in */
+    enqueue(ST_WAIT, 0, 300, 0, 0);
+    state = S_SLEEP; sleep_until = now_ms + 1100;
+    return 0;
+}
+
+/* ---- menus: texts are the EXE's (glyph strings, .data) ---- */
+static const uint8_t *exe_ptr(uint32_t va) {           /* .data VA 0x425000.. = file 0x23000.. */
+    if (!exe || va < 0x425000 || va >= 0x425000 + 0xA400) return NULL;
+    return exe + 0x23000 + (va - 0x425000);
+}
+static const uint8_t *exe_str(uint32_t table, int i) {
+    const uint8_t *p = exe_ptr(table + 4 * i);
+    if (!p) return NULL;
+    return exe_ptr((uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24));
+}
+static void menu_text(const uint8_t *s, int x, int y, int colour) {   /* msg_run(x, y, s, colour, 0xE4, 0, 0) */
+    if (!s) return;
+    TextState t = ts;
+    int len = 0;
+    while (len < 400 && s[len] != 0xAF) len++;
+    text_begin(&t, s, len + 1);
+    t.x = t.margin = x; t.y = y; t.wrapped = 0; t.ctrl = NULL; t.colour = colour; t.shadow = 0xE4; t.names = names;
+    while (text_run(&t, 0) != TEXT_END) {}
+}
+
+enum { M_NONE, M_RCLICK, M_SLOTS, M_TITLE, M_HIDE };
+static int menu = M_NONE, menu_cur, menu_n, menu_slots_save, menu_ret;
+static uint32_t textl_save[W * H];
+static int menu_state_save;
+
+static void menu_draw(void) {
+    memset(textl, 0, sizeof textl);
+    if (menu == M_RCLICK) {                            /* 0x415110: items at (240, 140), 34 px apart */
+        for (int i = 0; i < menu_n; i++) {
+            int en = i != 3 && i != 4 && i != 6;       /* 回想, 名前変更, アルバム: not done yet */
+            menu_text(exe_str(0x429218, i), 240, 140 + i * 34, !en ? 0xE7 : i == menu_cur ? 0xE5 : 0xE6);
+        }
+    } else if (menu == M_SLOTS) {                      /* 0x414C30: five frames 86 px high from y 40 */
+        menu_text(exe_str(0x4294B8, menu_slots_save ? 1 : 0), 64, 8, 0xE5);
+        for (int k = 0; k < 5; k++) {
+            uint32_t c = pal_text(k == menu_cur ? 0xE5 : 0xE6), sh = pal_text(0xE4);
+            int y0 = 40 + k * 86;
+            for (int pass = 0; pass < 2; pass++) {
+                uint32_t col = pass ? c : sh; int o = pass ? 0 : 2;
+                for (int x = 64 + o; x <= 575 + o; x++) for (int yy = 0; yy < 4; yy++) { textl[(y0 + o + yy) * W + x] = col; textl[(y0 + 78 + o + yy) * W + x] = col; }
+                for (int y = y0 + 4 + o; y <= y0 + 81 + o; y++) for (int xx = 0; xx < 4; xx++) { textl[y * W + 64 + o + xx] = col; textl[y * W + 572 + o + xx] = col; }
+            }
+            menu_text(exe_str(0x4290D8, k), 96, 56 + k * 86, k == menu_cur ? 0xE5 : 0xE6);
+            uint8_t d[9028];
+            if (sav_read(k, d)) {                      /* name (0xCC) and the time it was saved */
+                int x = 272;
+                for (int i = 0; i < 6; i++, x += 24) { int v = get16(d + 0xCC + i * 2); if (v != 0xFFFF) glyph_cb(NULL, v - 1, x, 56 + k * 86, k == menu_cur ? 0xE5 : 0xE6, 0xE4); }
+                char tbuf[32];
+                snprintf(tbuf, sizeof tbuf, "%04d %02d %02d  %02d %02d", get16(d + 0x1B2), d[0x1B4], d[0x1B5], d[0x1B6], d[0x1B7]);
+                int xx = 272;
+                for (const char *q = tbuf; *q; q++, xx += 16) { int g = ascii_glyph(*q); if (g >= 0) glyph_cb(NULL, g, xx, 86 + k * 86, k == menu_cur ? 0xE5 : 0xE6, 0xE4); }
+            } else menu_text(exe_ptr(0x429BC0), 272, (k + 1) * 86 - 22, k == menu_cur ? 0xE5 : 0xE6);
+        }
+    } else if (menu == M_TITLE) {                      /* 0x429150: 続きから / 初めから / おまけ / おまけ2 */
+        for (int i = 0; i < 2; i++)
+            menu_text(exe_str(0x429150, i), 236, 280 + i * 34, i == menu_cur ? 0xE5 : 0xE6);
+    }
+}
+
+static void menu_open(int m) {
+    if (menu == M_NONE) { memcpy(textl_save, textl, sizeof textl); menu_state_save = state; }
+    menu = m; menu_cur = 0;
+    menu_n = m == M_RCLICK ? 8 : m == M_SLOTS ? 5 : 2;
+    menu_draw();
+}
+static void menu_close(void) {
+    menu = M_NONE;
+    memcpy(textl, textl_save, sizeof textl);
+}
+
+static void start_game(void);
+static void font_cycle(void);
+
+/* returns 1 if the key was used by a menu */
+static int menu_key(int act) {                         /* act: 1 A, 2 up, 3 down, 4 B/menu */
+    if (menu == M_NONE) return 0;
+    if (menu == M_HIDE) { menu_close(); return 1; }
+    if (act == 2) { menu_cur = (menu_cur + menu_n - 1) % menu_n; menu_draw(); return 1; }
+    if (act == 3) { menu_cur = (menu_cur + 1) % menu_n; menu_draw(); return 1; }
+    if (act == 4) {
+        if (menu == M_SLOTS && menu_ret == M_RCLICK) { menu = M_RCLICK; menu_n = 8; menu_cur = menu_slots_save ? 2 : 1; menu_draw(); }
+        else if (menu == M_SLOTS && menu_ret == M_TITLE) { menu = M_TITLE; menu_n = 2; menu_cur = 0; menu_draw(); }
+        else if (menu != M_TITLE) menu_close();
+        return 1;
+    }
+    if (act != 1) return 1;
+    if (menu == M_RCLICK) {
+        switch (menu_cur) {
+        case 0: menu = M_HIDE; memset(textl, 0, sizeof textl); break;        /* 文字を消す */
+        case 1: case 2: menu_slots_save = menu_cur == 2; menu_ret = M_RCLICK; menu = M_SLOTS; menu_n = 5; menu_cur = 0; menu_draw(); break;
+        case 5: font_cycle(); menu_close(); break;
+        case 7: menu_close(); title_open(); break;     /* ゲーム終了: back to the title */
+        default: break;
+        }
+    } else if (menu == M_SLOTS) {
+        int k = menu_cur;
+        if (menu_slots_save) { game_save(k); menu_draw(); }
+        else {
+            uint8_t d[9028];
+            if (sav_read(k, d)) { menu = M_NONE; memset(textl, 0, sizeof textl); memset(textl_save, 0, sizeof textl_save); game_load(k); }
+        }
+    } else if (menu == M_TITLE) {
+        if (menu_cur == 0) { menu_slots_save = 0; menu_ret = M_TITLE; menu = M_SLOTS; menu_n = 5; menu_cur = 0; menu_draw(); }
+        else { menu = M_NONE; memset(textl, 0, sizeof textl); start_game(); }
+    }
+    return 1;
+}
+
+/* フォント変更: Leaf font, then each LVNS3_01..07.KNJ that exists (0x4147F0) */
+static int font_choice;
+static void font_cycle(void) {
+    for (int k = 1; k <= 8; k++) {
+        int n = (font_choice + k) % 8;
+        uint8_t *f = NULL; size_t len = 0;
+        if (n == 0) f = pak_read_name(&dat, "KNJ_ALL.KNJ", &len);
+        else {
+            char path[1100]; snprintf(path, sizeof path, "%s/LVNS3_%02d.KNJ", save_dir, n);
+            FILE *fp = fopen(path, "rb");
+            if (fp) { f = malloc(199368); len = fread(f, 1, 199368, fp); fclose(fp); if (len != 199368) { free(f); f = NULL; } }
+        }
+        if (f) { free(font); font = f; font_count = (int)(len / 72); font_choice = n; return; }
+    }
+}
+
+/* title (approximated: TITLE.LF2 on black with petals; the opening animation
+ * 0x407BE0 and the Leaf logo 0x406810 are not done) */
+static void title_open(void) {
+    qh = qt = 0; q_started = 0;
+    audio_music_stop(); mus_cur = 0xFF; mus_state = 0;
+    audio_se_unload(); se_cur = 0xFF;
+    clear_slots(); filter = filter_next = 0;
+    fill(clean, rgb(0, 0, 0));
+    LF2Image img;
+    if (load_lf2("TITLE.LF2", &img) == 0) { blit(clean, &img, img.x, img.y, (const uint8_t (*)[3])img.pal); lf2_free(&img); }
+    compose(); memcpy(screen, back, sizeof screen);
+    memset(textl, 0, sizeof textl);
+    weather = 0; weather_set(5);
+    disp = disp_from = D_NORMAL; anim_dur = 0;
+    state = S_END; status[0] = 0;
+    menu = M_NONE; menu_open(M_TITLE);
+}
+
 static void start_game(void) {
+    weather = 0; qh = qt = 0;
     vm.host = (VmHost){ NULL, h_load_script, cmd, h_trace };
     clear_slots();
     fill(clean, rgb(0, 0, 0)); fill(back, rgb(0, 0, 0)); fill(screen, rgb(0, 0, 0));
@@ -1517,6 +1777,15 @@ static void start_game(void) {
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : DATA_DIR;
     open_data(dir);
+    {   /* saves beside the data (the folder of a .cue) */
+        snprintf(save_dir, sizeof save_dir, "%s", dir);
+        size_t l = strlen(save_dir);
+        if (l > 4 && strcasecmp(save_dir + l - 4, ".cue") == 0) {
+            char *sl = strrchr(save_dir, '/'), *bs = strrchr(save_dir, '\\');
+            if (bs && (!sl || bs > sl)) sl = bs;
+            if (sl) *sl = 0; else snprintf(save_dir, sizeof save_dir, ".");
+        }
+    }
 
 #ifndef __SWITCH__
     /* test mode: toheart-nx DIR --trans IN|OUT N MS OUT.bmp: effect N on background 1, MS ms in */
@@ -1554,6 +1823,21 @@ int main(int argc, char **argv) {
         SDL_FreeSurface(s);
         return r;
     }
+    /* test mode: toheart-nx DIR --load SAVEDIR SLOT OUT.bmp: load an original save */
+    if (argc > 5 && strcmp(argv[2], "--load") == 0) {
+        vm.host = (VmHost){ NULL, h_load_script, cmd, h_trace };
+        snprintf(save_dir, sizeof save_dir, "%s", argv[3]);
+        printf("load %d\n", game_load(atoi(argv[4])));
+        uint32_t t2 = 100000;
+        for (int k = 0; k < 400 && state != S_WAIT && state != S_PAGE; k++) { ts.typing = 0; t2 += 500; update(t2); }
+        now_ms = t2; steps_update(t2 + 5000);
+        present();
+        printf("scn %04X pos %d day %d | %s\n", vm.scn_id, vm.pos, vm.var[0xAB], last_trace);
+        SDL_Surface *s = SDL_CreateRGBSurfaceFrom(fb, W, H, 32, W * 4, 0xFF0000, 0xFF00, 0xFF, 0);
+        int r = SDL_SaveBMP(s, argv[5]);
+        SDL_FreeSurface(s);
+        return r;
+    }
     /* test mode: toheart-nx DIR --msg SCN M OUT.bmp: message M of script SCN on black */
     if (argc > 5 && strcmp(argv[2], "--msg") == 0) {
         vm.host = (VmHost){ NULL, h_load_script, cmd, h_trace };
@@ -1579,6 +1863,15 @@ int main(int argc, char **argv) {
             press_a(t);
             for (int k = 0; k < 10000 && (state == S_TYPE || state == S_SLEEP || state == S_PAUSE); k++) { ts.typing = 0; t += 5000; update(t); }
             now_ms = t + 5000; steps_update(now_ms);
+        }
+        if (getenv("SAVETEST")) {                      /* save to slot 4 in /tmp, load it back */
+            snprintf(save_dir, sizeof save_dir, "/tmp");
+            printf("save %d\n", game_save(4));
+            start_game();
+            printf("load %d\n", game_load(4));
+            uint32_t t2 = now_ms + 100000;
+            for (int k = 0; k < 400 && state != S_WAIT && state != S_PAGE; k++) { ts.typing = 0; t2 += 500; update(t2); }
+            now_ms = t2; steps_update(t2 + 5000);
         }
         present();
         icon_hide();
@@ -1626,14 +1919,14 @@ int main(int argc, char **argv) {
     for (int i = 0; i < SDL_NumJoysticks(); i++) if (SDL_IsGameController(i)) SDL_GameControllerOpen(i);
 #endif
 
-    start_game();
+    title_open();
 
     int running = 1;
     while (running) {
         SDL_Event e;
         uint32_t now = SDL_GetTicks();
         while (SDL_PollEvent(&e)) {
-            enum { NONE, ADV, UP, DOWN, INFO, QUIT } act = NONE;
+            enum { NONE, ADV, UP, DOWN, INFO, QUIT, MENU } act = NONE;
             switch (e.type) {
             case SDL_QUIT: act = QUIT; break;
             case SDL_KEYDOWN:
@@ -1642,15 +1935,20 @@ int main(int argc, char **argv) {
                 case SDLK_UP: act = UP; break;
                 case SDLK_DOWN: act = DOWN; break;
                 case SDLK_F1: act = INFO; break;
+                case SDLK_x: case SDLK_BACKSPACE: act = MENU; break;
                 case SDLK_ESCAPE: act = QUIT; break;
                 }
                 break;
-            case SDL_MOUSEBUTTONDOWN: if (e.button.button == SDL_BUTTON_LEFT) act = ADV; break;
+            case SDL_MOUSEBUTTONDOWN:
+                if (e.button.button == SDL_BUTTON_LEFT) act = ADV;
+                else if (e.button.button == SDL_BUTTON_RIGHT) act = MENU;
+                break;
             case SDL_FINGERDOWN: act = ADV; break;
 #ifdef __SWITCH__
             case SDL_JOYBUTTONDOWN:   /* A0 B1 X2 Y3 L6 R7 ZL8 ZR9 +10 -11 dpad 12-15 */
                 switch (e.jbutton.button) {
                 case 0: act = ADV; break;
+                case 1: case 2: act = MENU; break;
                 case 13: act = UP; break;
                 case 15: act = DOWN; break;
                 case 3: act = INFO; break;
@@ -1661,6 +1959,7 @@ int main(int argc, char **argv) {
             case SDL_CONTROLLERBUTTONDOWN:
                 switch (e.cbutton.button) {
                 case SDL_CONTROLLER_BUTTON_A: act = ADV; break;
+                case SDL_CONTROLLER_BUTTON_B: case SDL_CONTROLLER_BUTTON_X: act = MENU; break;
                 case SDL_CONTROLLER_BUTTON_DPAD_UP: act = UP; break;
                 case SDL_CONTROLLER_BUTTON_DPAD_DOWN: act = DOWN; break;
                 case SDL_CONTROLLER_BUTTON_Y: act = INFO; break;
@@ -1668,6 +1967,14 @@ int main(int argc, char **argv) {
                 }
                 break;
 #endif
+            }
+            if (act == ADV && menu_key(1)) continue;
+            if (act == UP && menu_key(2)) continue;
+            if (act == DOWN && menu_key(3)) continue;
+            if (act == MENU) {
+                if (menu_key(4)) continue;
+                if (state == S_WAIT || state == S_PAGE || state == S_CHOICE) menu_open(M_RCLICK);   /* 0x415110 */
+                continue;
             }
             switch (act) {
             case ADV: press_a(now); break;
