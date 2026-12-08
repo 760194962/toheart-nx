@@ -259,7 +259,7 @@ static void h_trace(void *ctx, const char *m) { (void)ctx; snprintf(last_trace, 
 
 /* ---------------- display steps (fades, waits, scene changes) ---------------- */
 
-enum { ST_ANIM, ST_WAIT, ST_SCENE, ST_TRANS, ST_SET, ST_CLEAR };
+enum { ST_ANIM, ST_WAIT, ST_SCENE, ST_TRANS, ST_SET, ST_CLEAR, ST_MUSIC };
 typedef struct { int kind, to, dur, op, n; } Step;
 static Step q[32];
 static int qh, qt, q_started;
@@ -355,17 +355,60 @@ static int out_effect(int n) {
     return ms;
 }
 
-static int queued_track;                              /* 87: play at the next scene change */
+/* ---------------- CD music (0x401230 and friends) ----------------
+ * State as LVNS3.EXE keeps it: the current number (0x434D42, 0xFF = none),
+ * the MCI state (0x434880: 0 stopped, 1 playing, 2 "finish": no more loops)
+ * and the number queued by 87 for the next scene change (0x434DEC).
+ * The audio side is told what to do; waits are returned to the VM. */
+static int mus_cur = 0xFF, mus_state, mus_loop, mus_queue;
+#define MUS_FADE_MS 960                               /* 0x401520: 32 volume steps, 30 ms each */
 
-/* script music number -> CD track: table at 0x428540, plus 1 for the data track
- * (0x4012E6). Entries 27-33 are reordered on the disc. */
+/* script music number -> CD track: byte table at 0x428540, +1 (0x4012ED),
+ * +1 again (0x401392) -> track 2 for music 0. Entries 27-33 are reordered. */
 static const uint8_t CD_MAP[40] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
     20, 21, 22, 23, 24, 25, 26, 29, 30, 31, 32, 33, 27, 28, 0, 0, 64, 76, 67, 0};
-static int cd_track(int n) { return (n < 40 ? CD_MAP[n] : n) + 1; }
-static int cur_music = -1;                            /* script number, 0x434D42 */
+static int cd_track(int n) { return (n < 40 ? CD_MAP[n] : n) + 2; }
+
+enum { MUS_NONE, MUS_FADE_PLAY, MUS_FADE_STOP, MUS_PLAY, MUS_STOP };
+static void mus_do(int act, int n, int loop) {        /* the audible part */
+    if (act == MUS_FADE_PLAY) {
+        if (audio_music_fade_then_play(MUS_FADE_MS, cd_track(n), loop) != 0) snprintf(last_trace, sizeof last_trace, "no music track %d", cd_track(n));
+    } else if (act == MUS_PLAY) {
+        if (audio_music_play(cd_track(n), loop) != 0) snprintf(last_trace, sizeof last_trace, "no music track %d", cd_track(n));
+    } else if (act == MUS_FADE_STOP) audio_music_fadeout(MUS_FADE_MS);
+    else if (act == MUS_STOP) audio_music_stop();
+}
+
+/* 80/88 n: change music (0x40D627 / 0x40D6C7) */
+static int mus_play(int n, int loop) {
+    if (n == mus_cur) return 0;
+    int fade = mus_cur != 0xFF;                       /* 0x401510, 0x401520, 0x401490 */
+    mus_cur = 0xFF; mus_state = 0;
+    if (n == 0xFF) { mus_do(fade ? MUS_FADE_STOP : MUS_STOP, 0, 0); return fade ? MUS_FADE_MS : 0; }
+    mus_do(fade ? MUS_FADE_PLAY : MUS_PLAY, n, loop);
+    mus_cur = n; mus_state = 1; mus_loop = loop;
+    return fade ? MUS_FADE_MS : 0;
+}
+
+/* scene change, after loading the picture (0x412D09): returns the wait */
+static int mus_scene(int *act, int *n) {
+    int ms = 0;
+    *act = MUS_NONE; *n = 0;
+    if (mus_state == 2) {
+        int fade = mus_cur != 0xFF;
+        *act = fade ? MUS_FADE_STOP : MUS_STOP;
+        if (fade) ms = MUS_FADE_MS;
+        mus_cur = 0xFF; mus_state = 0;
+        if (mus_queue) {
+            *act = fade ? MUS_FADE_PLAY : MUS_PLAY; *n = mus_queue;
+            mus_cur = mus_queue; mus_state = 1; mus_loop = 1;
+        }
+    }
+    mus_queue = 0;
+    return ms;
+}
 
 static void scene_load(int op, int n) {               /* BD/BE/BF/C0 load part */
-    if (queued_track) { audio_music_play(cd_track(queued_track), 1); cur_music = queued_track; queued_track = 0; }
     if (op == 0xBD) h_bg(n);
     else if (op == 0xBE) h_cg('V', n);
     else h_cg('H', n);
@@ -379,6 +422,7 @@ static void steps_update(uint32_t now) {
             if (st->kind == ST_ANIM) {
                 disp_from = disp; disp = st->to; anim_start = now; anim_dur = st->dur;
             } else if (st->kind == ST_SCENE) scene_load(st->op, st->n);
+            else if (st->kind == ST_MUSIC) mus_do(st->to, st->n, 1);
             else if (st->kind == ST_SET) { disp = disp_from = st->to; anim_dur = 0; }
             else if (st->kind == ST_CLEAR) { clear_slots(); fill(clean, rgb(0,0,0)); fill(back, rgb(0,0,0)); fill(screen, rgb(0,0,0)); }
             else if (st->kind == ST_TRANS) { tr_kind = st->op; tr_src = st->n; tr_pass = 0; }
@@ -400,6 +444,7 @@ static void steps_finish(void) {                       /* jump to the end of eve
     while (qh < qt) {
         Step *st = &q[qh];
         if (!q_started && st->kind == ST_SCENE) scene_load(st->op, st->n);
+        if (!q_started && st->kind == ST_MUSIC) mus_do(st->to, st->n, 1);
         if (!q_started && st->kind == ST_CLEAR) { clear_slots(); fill(clean, rgb(0,0,0)); fill(back, rgb(0,0,0)); fill(screen, rgb(0,0,0)); }
         if (st->kind == ST_TRANS) {
             if (!q_started) { tr_kind = st->op; tr_src = st->n; tr_pass = 0; }
@@ -439,22 +484,31 @@ static int cmd(void *ctx, int op, const uint8_t *a) {
     case 0x79: if (disp != D_DIM) return 0; return enqueue(ST_ANIM, D_NORMAL, 300, 0, 0);          /* 0x40EFA0 */
     case 0x7A: if (disp != D_NORMAL && disp != D_WHITE) return 0; return enqueue(ST_ANIM, D_DIM, 300, 0, 0); /* 0x40ED00 */
     /* CD music (0x401230 and friends); current track = 0x434D42 */
-    case 0x80: case 0x88:
-        if (a[0] == cur_music && audio_music_track() >= 0) return 0;
-        audio_music_stop();
-        cur_music = a[0];
-        if (audio_music_play(cd_track(a[0]), op == 0x80) != 0) snprintf(last_trace, sizeof last_trace, "no music Track%02d", cd_track(a[0]));
-        return 0;
-    case 0x81: return 0;                               /* 0x401510: mark for fade-out */
-    case 0x82: audio_music_stop(); cur_music = -1; return 0;   /* 0x401490 */
-    case 0x85:                                         /* 0x401520: 32 volume steps of ~30 ms, then stop */
-        if (audio_music_track() < 0) return 0;
-        audio_music_fadeout(1000); return 1000;
-    case 0x86: {                                       /* 0x401610: wait for the track to end */
-        int ms = audio_music_remaining_ms();
-        return ms > 0 ? ms : 0;
+    case 0x80: case 0x88: return mus_play(a[0], op == 0x80);
+    case 0x81: mus_state = 2; audio_music_set_loop(0); return 0;     /* 0x401510 */
+    case 0x82: mus_do(MUS_STOP, 0, 0); mus_cur = 0xFF; mus_state = 0; return 0;   /* 0x401490 */
+    case 0x85: {                                       /* 0x401520: fade out, then stop */
+        if (mus_state == 0) return 0;
+        int fade = mus_cur != 0xFF;
+        mus_do(fade ? MUS_FADE_STOP : MUS_STOP, 0, 0);
+        mus_cur = 0xFF; mus_state = 0;
+        return fade ? MUS_FADE_MS : 0;
     }
-    case 0x87: queued_track = a[0] == cur_music ? 0 : a[0]; return 0;
+    case 0x86: {                                       /* 0x401610: wait for a one-shot track to end */
+        if (mus_state != 1) return 0;
+        int ms = 0;
+        if (!mus_loop && mus_cur != 0xFF) {
+            int left = audio_music_remaining_ms();     /* polled every 600 ms */
+            if (left > 0) ms = (left + 599) / 600 * 600;
+        }
+        if (ms == 0) mus_do(MUS_STOP, 0, 0);          /* else it simply runs out */
+        mus_cur = 0xFF; mus_state = 0;
+        return ms;
+    }
+    case 0x87:                                         /* 0x40D692: queue for the next scene change */
+        if (a[0] == mus_cur) { mus_queue = 0; if (mus_state == 2) { mus_state = 1; audio_music_set_loop(1); } }
+        else mus_queue = a[0];
+        return 0;
     /* sound effect buffer (0x401A20 ...) */
     case 0xA0: {
         char name[20];
@@ -476,6 +530,7 @@ static int cmd(void *ctx, int op, const uint8_t *a) {
         if (out != 0 && out != 0x0B && disp == D_DIM) { ms += enqueue(ST_ANIM, D_NORMAL, 300, 0, 0); ms += enqueue(ST_WAIT, 0, 200, 0, 0); }
         if (out != 0xFF) ms += out_effect(out);
         ms += enqueue(ST_SCENE, 0, 0, op, n);
+        { int act, mn, w = mus_scene(&act, &mn); if (act != MUS_NONE) ms += enqueue(ST_MUSIC, act, w, 0, mn); }
         if (in != 0xFF) ms += in_effect(in);
         if (n != 0) ms += enqueue(ST_WAIT, 0, 1000, 0, 0);
         ms += enqueue(ST_ANIM, D_DIM, 300, 0, 0);

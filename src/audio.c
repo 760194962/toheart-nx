@@ -1,11 +1,13 @@
-/* Audio: CD music (mp3 files) and the sound-effect buffer, mixed with SDL audio.
+/* Audio: CD music and the sound-effect buffer, mixed with SDL audio.
  *
- * Looping CD tracks: LVNS3.EXE (0x40137F) ends a looping track 2 s 37 frames
- * (187 CD frames) before the length MCI reports and starts it again. The rips
- * for _inmm are padded with about 2.5 s of silence for exactly this, so the
- * same cut is applied here. Played straight from a CD image, the track runs
- * from INDEX 01 to the next track's INDEX 01 (what MCI reports), so the cut
- * lands in the next track's pregap just as it did on the real drive.
+ * CD music follows LVNS3.EXE's MCI code (0x401230):
+ *  - a track is played from its start "to" its MCI length; for a looping
+ *    track the end is cut 2 s 37 frames (187 CD frames) early (0x4013AB),
+ *    and a poll restarts it once the drive reports "stopped" (0x4011A2);
+ *  - the MCI length runs from INDEX 01 to the next track's INDEX 01, so on
+ *    a CD image the cut lands in the next track's pregap, as on the drive.
+ *    The mp3 rips made for _inmm are padded with ~2.5 s of silence for the
+ *    same reason, so the same cut applies to them.
  */
 #include "audio.h"
 #include "disc.h"
@@ -31,16 +33,22 @@ static SDL_AudioDeviceID dev;
 static char music_dir[1024];
 static const Disc *disc;
 
-static struct {
-    int track, loop, playing;
+typedef struct {
+    int track;                          /* -1 = none */
+    int loop;                           /* restart at the end */
+    int cut;                            /* end 187 frames early (played as a loop) */
+    int playing;
+    int raw;                            /* CD-DA from the image, else mp3 */
     drmp3 mp3;
-    int raw;                            /* streaming CD-DA from the image */
     FILE *rf;
-    uint64_t rstored;                   /* frames actually in the file */
-    uint64_t roff;
+    uint64_t roff, rstored;             /* byte offset, frames stored in the file */
     uint64_t total, pos, loop_end;
-    int fade_total, fade_left;          /* in frames; 0 = no fade */
-} mu = { .track = -1 };
+} Src;
+
+static Src mu = { .track = -1 }, nx = { .track = -1 };
+static int fade_total, fade_left;       /* frames; 0 = no fade */
+static int nx_ready;                    /* start nx when the fade ends */
+static int nx_delay;                    /* frames of silence before nx when nothing was playing */
 
 static struct {
     int16_t *pcm;                       /* 22050 Hz mono */
@@ -51,6 +59,71 @@ static struct {
     int fade_total, fade_left;
 } se;
 
+static void src_close(Src *s) {
+    if (s->track >= 0) { if (s->raw) fclose(s->rf); else drmp3_uninit(&s->mp3); }
+    s->track = -1; s->playing = 0;
+}
+
+static void src_rewind(Src *s) {
+    if (s->raw) SEEK64(s->rf, s->roff); else drmp3_seek_to_pcm_frame(&s->mp3, 0);
+    s->pos = 0;
+}
+
+/* opens a track without touching the audio thread */
+static int src_open(Src *s, int track, int loop) {
+    memset(s, 0, sizeof *s);
+    s->track = -1;
+    if (disc) {
+        const char *path;
+        uint64_t off, stored, total;
+        if (disc_audio(disc, track, &path, &off, &stored, &total) != 0) return -1;
+        FILE *f = fopen(path, "rb");
+        if (!f) return -1;
+        setvbuf(f, NULL, _IOFBF, 64 * 1024);
+        s->raw = 1; s->rf = f; s->roff = off; s->rstored = stored; s->total = total;
+    } else {
+        char path[1100];
+        snprintf(path, sizeof path, "%s/Track%02d.mp3", music_dir, track);
+        if (!drmp3_init_file(&s->mp3, path, NULL)) return -1;
+        s->total = drmp3_get_pcm_frame_count(&s->mp3);
+    }
+    s->track = track; s->loop = loop; s->cut = loop;
+    s->loop_end = s->total > LOOP_TRIM_FRAMES * 2 ? s->total - LOOP_TRIM_FRAMES : s->total;
+    src_rewind(s);
+    s->playing = 1;
+    return 0;
+}
+
+/* reads up to `want` frames as stereo; returns frames, 0 at the end */
+static int src_read(Src *s, int16_t *buf, int want) {
+    uint64_t end = s->cut ? s->loop_end : s->total;
+    if (s->pos >= end) return 0;
+    if ((uint64_t)want > end - s->pos) want = (int)(end - s->pos);
+    int got;
+    if (s->raw) {
+        if (s->pos < s->rstored) {
+            uint64_t n = s->rstored - s->pos;
+            if (n < (uint64_t)want) want = (int)n;
+            got = (int)fread(buf, 4, want, s->rf);
+            if (got <= 0) { memset(buf, 0, (size_t)want * 4); got = want; }
+        } else {                        /* pregap not stored in the image */
+            memset(buf, 0, (size_t)want * 4); got = want;
+        }
+    } else {
+        static int16_t tmp[4096 * 2];
+        int ch = s->mp3.channels;
+        if (want > 4096 / (ch > 2 ? ch : 2) * 2) want = 4096 / (ch > 2 ? ch : 2) * 2;
+        got = (int)drmp3_read_pcm_frames_s16(&s->mp3, want, tmp);
+        if (got <= 0) { s->pos = end; return 0; }
+        for (int i = 0; i < got; i++) {
+            buf[i * 2]     = tmp[i * ch];
+            buf[i * 2 + 1] = ch >= 2 ? tmp[i * ch + 1] : tmp[i * ch];
+        }
+    }
+    s->pos += got;
+    return got;
+}
+
 static void mix(void *ud, Uint8 *stream, int bytes) {
     (void)ud;
     int16_t *out = (int16_t *)stream;
@@ -60,50 +133,34 @@ static void mix(void *ud, Uint8 *stream, int bytes) {
 
     /* music */
     int done = 0;
-    while (mu.playing && done < frames) {
+    if (!mu.playing && nx_ready && nx_delay > 0) { nx_delay -= frames; done = frames; }
+    while (done < frames) {
+        if (!mu.playing) {
+            if (nx_ready && !fade_total && nx_delay <= 0) { src_close(&mu); mu = nx; nx.track = -1; nx_ready = 0; continue; }
+            break;
+        }
         int want = frames - done;
         if (want > 4096) want = 4096;
-        uint64_t end = mu.loop ? mu.loop_end : mu.total;
-        if (mu.pos >= end) {
-            if (mu.loop) {
-                if (mu.raw) SEEK64(mu.rf, mu.roff); else drmp3_seek_to_pcm_frame(&mu.mp3, 0);
-                mu.pos = 0; continue;
-            }
-            mu.playing = 0; break;
+        int got = src_read(&mu, buf, want);
+        if (got == 0) {
+            if (mu.loop && !fade_total) { src_rewind(&mu); continue; }
+            mu.playing = 0;
+            if (fade_total) { fade_total = fade_left = 0; }
+            continue;
         }
-        if ((uint64_t)want > end - mu.pos) want = (int)(end - mu.pos);
-        drmp3_uint64 got;
-        int ch;
-        if (mu.raw) {
-            ch = 2;
-            if (mu.pos < mu.rstored) {
-                uint64_t n = mu.rstored - mu.pos;
-                if (n < (uint64_t)want) want = (int)n;
-                got = fread(buf, 4, want, mu.rf);
-                if (got == 0) { memset(buf, 0, (size_t)want * 4); got = want; }
-            } else {                    /* pregap not stored in the image */
-                memset(buf, 0, (size_t)want * 4); got = want;
-            }
-        } else {
-            ch = mu.mp3.channels;
-            got = drmp3_read_pcm_frames_s16(&mu.mp3, want, buf);
-        }
-        if (got == 0) { mu.pos = end; continue; }
-        for (drmp3_uint64 i = 0; i < got; i++) {
+        for (int i = 0; i < got; i++) {
             int vol = 256;
-            if (mu.fade_total) {
-                vol = mu.fade_left * 256 / mu.fade_total;
-                if (mu.fade_left > 0) mu.fade_left--;
+            if (fade_total) {
+                vol = fade_left * 256 / fade_total;
+                if (fade_left > 0) fade_left--;
             }
-            int l, r;
-            if (ch >= 2) { l = buf[i * ch]; r = buf[i * ch + 1]; }
-            else l = r = buf[i];
-            out[(done + i) * 2]     = (int16_t)(l * vol / 256);
-            out[(done + i) * 2 + 1] = (int16_t)(r * vol / 256);
+            out[(done + i) * 2]     = (int16_t)(buf[i * 2] * vol / 256);
+            out[(done + i) * 2 + 1] = (int16_t)(buf[i * 2 + 1] * vol / 256);
         }
-        done += (int)got; mu.pos += got;
-        if (mu.fade_total && mu.fade_left <= 0) { mu.playing = 0; break; }
+        done += got;
+        if (fade_total && fade_left <= 0) { mu.playing = 0; fade_total = 0; }
     }
+    if (!mu.playing && nx_ready && !fade_total && nx_delay <= 0) { src_close(&mu); mu = nx; nx.track = -1; nx_ready = 0; }
 
     /* sound effect: 22050 -> 44100, linear interpolation */
     if (se.playing && se.pcm && se.len) {
@@ -145,70 +202,65 @@ int audio_init(const char *data_dir) {
 void audio_quit(void) {
     if (dev) SDL_CloseAudioDevice(dev);
     dev = 0;
-    if (mu.track >= 0) { if (mu.raw) fclose(mu.rf); else drmp3_uninit(&mu.mp3); }
-    mu.track = -1;
+    src_close(&mu); src_close(&nx); nx_ready = 0;
     free(se.pcm);
-}
-
-static void music_close(void) {
-    if (mu.track >= 0) { if (mu.raw) fclose(mu.rf); else drmp3_uninit(&mu.mp3); }
-    mu.track = -1; mu.playing = 0;
 }
 
 int audio_music_play(int track, int loop) {
     if (!dev) return -1;
-    if (disc) {
-        const char *path;
-        uint64_t off, stored, total;
-        if (disc_audio(disc, track, &path, &off, &stored, &total) != 0) return -1;
-        FILE *f = fopen(path, "rb");
-        if (!f) return -1;
-        setvbuf(f, NULL, _IOFBF, 64 * 1024);
-        SEEK64(f, off);
-        SDL_LockAudioDevice(dev);
-        music_close();
-        mu.raw = 1; mu.rf = f; mu.roff = off; mu.rstored = stored;
-        mu.track = track; mu.loop = loop; mu.pos = 0; mu.fade_total = mu.fade_left = 0;
-        mu.total = total;
-        mu.loop_end = mu.total > LOOP_TRIM_FRAMES * 2 ? mu.total - LOOP_TRIM_FRAMES : mu.total;
-        mu.playing = 1;
-        SDL_UnlockAudioDevice(dev);
-        return 0;
-    }
-    char path[1100];
-    snprintf(path, sizeof path, "%s/Track%02d.mp3", music_dir, track);
+    Src s;
+    if (src_open(&s, track, loop) != 0) return -1;
     SDL_LockAudioDevice(dev);
-    music_close();
-    int ok = drmp3_init_file(&mu.mp3, path, NULL);
-    if (ok) {
-        mu.raw = 0;
-        mu.track = track; mu.loop = loop; mu.pos = 0; mu.fade_total = mu.fade_left = 0;
-        mu.total = drmp3_get_pcm_frame_count(&mu.mp3);
-        drmp3_seek_to_pcm_frame(&mu.mp3, 0);
-        mu.loop_end = mu.total > LOOP_TRIM_FRAMES * 2 ? mu.total - LOOP_TRIM_FRAMES : mu.total;
-        mu.playing = 1;
-    }
+    src_close(&mu); src_close(&nx); nx_ready = 0;
+    fade_total = fade_left = 0;
+    mu = s;
     SDL_UnlockAudioDevice(dev);
-    return ok ? 0 : -1;
+    return 0;
+}
+
+int audio_music_fade_then_play(int ms, int track, int loop) {
+    if (!dev) return -1;
+    Src s;
+    int rc = src_open(&s, track, loop);
+    SDL_LockAudioDevice(dev);
+    src_close(&nx); nx_ready = 0;
+    if (rc == 0) { nx = s; nx_ready = 1; }
+    nx_delay = 0;
+    if (mu.playing) {
+        if (!fade_total) { fade_total = fade_left = ms * RATE / 1000; if (!fade_total) mu.playing = 0; }
+    } else nx_delay = ms * RATE / 1000;
+    SDL_UnlockAudioDevice(dev);
+    return rc;
 }
 
 void audio_music_stop(void) {
     if (!dev) return;
-    SDL_LockAudioDevice(dev); music_close(); SDL_UnlockAudioDevice(dev);
+    SDL_LockAudioDevice(dev); src_close(&mu); src_close(&nx); nx_ready = 0; fade_total = fade_left = 0; SDL_UnlockAudioDevice(dev);
 }
 
 void audio_music_fadeout(int ms) {
     if (!dev) return;
     SDL_LockAudioDevice(dev);
-    if (mu.playing) { mu.fade_total = mu.fade_left = ms * RATE / 1000; if (!mu.fade_total) mu.playing = 0; }
+    src_close(&nx); nx_ready = 0;
+    if (mu.playing && !fade_total) { fade_total = fade_left = ms * RATE / 1000; if (!fade_total) mu.playing = 0; }
+    SDL_UnlockAudioDevice(dev);
+}
+
+void audio_music_set_loop(int loop) {
+    if (!dev) return;
+    SDL_LockAudioDevice(dev);
+    if (mu.track >= 0) mu.loop = loop && mu.cut;
+    if (loop && mu.track >= 0 && !mu.playing && mu.cut && !nx_ready) { src_rewind(&mu); mu.playing = 1; }
     SDL_UnlockAudioDevice(dev);
 }
 
 int audio_music_track(void) { return mu.playing ? mu.track : -1; }
 
 int audio_music_remaining_ms(void) {
-    if (!mu.playing || mu.loop) return -1;
-    return (int)((mu.total - mu.pos) * 1000 / RATE);
+    if (!mu.playing) return 0;
+    if (mu.loop) return -1;
+    uint64_t end = mu.cut ? mu.loop_end : mu.total;
+    return mu.pos >= end ? 0 : (int)((end - mu.pos) * 1000 / RATE);
 }
 
 void audio_se_load(const int16_t *pcm, size_t n) {

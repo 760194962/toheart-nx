@@ -155,8 +155,40 @@ Transitions used by the scripts (in / out counts over all 993 files):
 
 Waits use `0x404000(t0, n)`: until GetTickCount − t0 > n × 10.
 
-## 8. Music numbers [verified]
+## 8. CD music [verified, disassembly of 0x401230 ff.]
 
-The number in `80`/`88`/`87` is not a CD track. `0x401230` looks it up in a byte
-table at `0x428540` and adds 1 (track 1 is data): 0–26 → tracks 2–28,
-27–31 → tracks 31–35, 32 → 29, 33 → 30.
+**Track number.** `0x401230(n, loop)` reads `table[n]` (bytes at `0x428540`), adds 1
+(`0x4012ED`, kept at `[esp+0x11]`), and adds 1 again before the play (`0x401392`):
+the MCI track (TMSF) is `table[n] + 2`. Music 0 is track 2 (the 12 s logo jingle,
+played once by the title code at `0x406C87`). 0–26 → tracks 2–28, 27–31 → 31–35,
+32 → 29, 33 → 30. The music-room list at `0x428518` (0…26, 32, 33, 27…31) is
+therefore CD order, tracks 2–35. The `_inmm.ini` beside an installed copy lists
+`Track02.mp3` first, i.e. MCI track *t* → `Track<t>.mp3`.
+
+**Playing.** Seek to the track, ask MCI for its length (MSF, `0x814` with
+`MCI_TRACK`), play from the track start to that length; a looping track stops
+2 s 37 f (187 frames) earlier. `0x432352` = loop flag.
+
+**State.** `0x434D42` current number (0xFF none), `0x434880` 0 stopped / 1 playing /
+2 "finish" (set by `0x401510`).
+
+- Loop restart (`0x4011A2`, polled): only if looping, state 1, a 10-tick holdoff has
+  run out and MCI mode is *stopped* (0x20D): replay the same number.
+- `80 n` / `88 n` (loop / once, `0x40D627` / `0x40D6C7`): nothing if `n` is
+  current. Otherwise, if something is current: `0x401510`, `0x401520`
+  (fade-out), `0x401490` (stop); then `0x401230(n, loop)`.
+- `81` → state 2 (`0x401510`): the current track no longer loops; it ends at its
+  loop point.
+- `82` → stop (`0x401490`: MCI stop, state 0, current 0xFF).
+- `83 x`, `84 x` → argument skipped, nothing else.
+- `85` → `0x401520`: if state ≠ 0 and something is current and the aux device
+  can set the volume, 32 steps of `auxSetVolume` with a 30 ms wait each
+  (`0x403FA0(3)`, ≈ 960 ms, blocking), then stop and restore the volume.
+- `86` → `0x401610`: only in state 1. For a one-shot track, poll MCI mode every
+  600 ms until it reports stopped; then (or at once for a looping one) stop.
+- `87 n` (`0x40D692`): if `n` is current, clear the queue and turn state 2 back to
+  1; otherwise queue `n` at `0x434DEC`.
+- Message scene changes (BD–C0, `0x412D09` and `0x412FE9`), right after the new
+  picture is loaded and before the in-effect: if state is 2, `0x401520` and then,
+  if something is queued, `0x401230(queued, 1)`. The queue is cleared either
+  way — a queued number without a preceding `81` is dropped.
