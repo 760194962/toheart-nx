@@ -141,17 +141,23 @@ through:
 | `45 n`, and the `in` byte of `BD`–`C0` | transition `0x41A180(n)` |
 | the `out` byte of `BD`–`C0` | transition to black `0x408EE0(n)`, then both buffers are cleared |
 
-Transitions used by the scripts (in / out counts over all 993 files):
+Transitions used by the scripts (in / out counts over all 993 files). In: switch at
+`0x41A1CA` (table `0x41A2EC`); out: `0x408F2A` (table `0x409088`). Both force 11 (at
+once) while skipping (`0x43BE70`, or `0x43C264` and `0x43BDFC`) and 0 when `0x436F84`
+is set. "> 8 bpp" below means a true-colour desktop (`0x43B628` = bits per pixel),
+which is what the original sees on any current Windows.
 
-| n | Effect |
-|---|---|
-| 0 | in: black, copy, fade from black 800 ms. out: fade to black 800 ms |
-| 10 | 16 passes, pass k copies the pixels with x mod 16 = k; a visible step every 2 passes, 40 ms each |
-| 11 | at once |
-| 5, 12 | 4×4 ordered dither (offsets at `0x429FA0`), 16 passes, a visible step every 2 passes, 80 ms each |
-| 8 | wipe from the left: 16-pixel columns, each dithered in 16 steps, staggered by one step; 56 steps of 20 ms |
-| 31 | in: copy, then wait 40 ms. out: fade to black 3200 ms |
-| 3, 4, 9 | spiral / spiral wipe / shutter — approximated |
+| n | In | Out |
+|---|---|---|
+| 0, 19–21 | black, copy, fade from black 800 ms (`0x41A370`) | fade to black 800 ms (`0x409110`; also 12, 22–29) |
+| 3 | diamonds: every 32×32 cell grows a diamond from its centre (memory (16,16)); ring k = 0…32, 30 ms per step; > 8 bpp shows even k only (`0x41ABB0`) | the same in black (`0x409930`) |
+| 4 | the same, column c running k = s − c, s = 0…51; > 8 bpp shows odd s only (`0x41AEB0`) | the same in black (`0x409BD0`) |
+| 5, 12 | 4×4 ordered dither (offsets `0x429FA0`), 16 passes, a visible step every 2 passes, 80 ms each | 5: dither to black (`0x409E40`); 12: fade |
+| 8 | wipe from the left: 16-px columns, each dithered in 16 steps, staggered by one; 56 steps of 20 ms | the same in black (`0x40A090`) |
+| 9 | opens from the middle: the picture squeezed into h = level × 30 rows, black above and below; level = elapsed × 16 / 200 ms, GetTickCount (`0x41B550`) | the back buffer squeezed shut, level = (300 − elapsed) × 16 / 300 (`0x40A280`) |
+| 10 | 16 passes, pass k copies x mod 16 = k; > 8 bpp shows odd passes only, 40 ms each (`0x41B730`) | the same in black (`0x40A490`) |
+| 11 | at once | both buffers cleared at once (`0x40A620`) |
+| 31 | copy, then wait 40 ms | fade to black 3200 ms (`0x40BC20`) |
 
 Waits use `0x404000(t0, n)`: until GetTickCount − t0 > n × 10.
 

@@ -277,10 +277,29 @@ static void show_back(void) { memcpy(screen, back, sizeof screen); }   /* 0x418B
  * out effects) into the screen in passes, waiting between visible steps with
  * GetTickCount (0x404000: until more than n*10 ms have passed; the clock steps
  * every 15.625 ms, so 40 ms -> 46.9, 80 -> 93.8, 20 -> 31.3). */
-enum { TR_INSTANT, TR_COL16, TR_DITHER4, TR_WIPE_L, TR_WIPE_R };
+enum { TR_INSTANT, TR_COL16, TR_DITHER4, TR_WIPE_L, TR_WIPE_R, TR_DIAMOND, TR_DIAMOND_SWEEP, TR_STRETCH, TR_SQUASH };
 static const uint16_t DITHER[16] = {0, 1282, 2, 1280, 641, 1923, 643, 1921, 1, 1283, 3, 1281, 640, 1922, 642, 1920}; /* 0x429FA0 */
 static uint32_t black_buf[W * H];
 static int tr_kind, tr_pass, tr_src;                   /* tr_src: 0 back, 1 black */
+
+static void tr_info(int kind, int *npass, int *per_step, int *step_ms);
+/* first: passes drawn before the first visible step (default: per_step) */
+static void tr_info2(int kind, int *npass, int *per_step, int *step_ms, int *first) {
+    *first = 0;
+    switch (kind) {
+    /* in/out 3 (0x41ABB0 / 0x409930): k = 0..32, wait 30 ms after each step; on a
+     * display deeper than 8 bpp only even k are shown (and waited for) */
+    case TR_DIAMOND:       *npass = 33; *per_step = 2; *step_ms = 31; *first = 1; return;
+    /* in/out 4 (0x41AEB0 / 0x409BD0): s = 0..51, only odd s shown at > 8 bpp */
+    case TR_DIAMOND_SWEEP: *npass = 52; *per_step = 2; *step_ms = 31; *first = 2; return;
+    /* in 9 (0x41B550): 200 ms, out 9 (0x40A280): 300 ms; levels 0..16 by GetTickCount */
+    case TR_STRETCH:       *npass = 17; *per_step = 1; *step_ms = 204; *first = 1; return;
+    case TR_SQUASH:        *npass = 17; *per_step = 1; *step_ms = 313; *first = 1; return;
+    }
+    int n, pp, m;
+    tr_info(kind, &n, &pp, &m);
+    *npass = n; *per_step = pp; *step_ms = m; *first = pp;
+}
 
 static void tr_info(int kind, int *npass, int *per_step, int *step_ms) {
     switch (kind) {
@@ -290,7 +309,59 @@ static void tr_info(int kind, int *npass, int *per_step, int *step_ms) {
     default:         *npass = 1;  *per_step = 1; *step_ms = 0; break;
     }
 }
-static int tr_duration(int kind) { int n, p, m; tr_info(kind, &n, &p, &m); return (n + p - 1) / p * m; }
+static int tr_duration(int kind) {
+    int n, p, m, f; tr_info2(kind, &n, &p, &m, &f);
+    if (kind == TR_STRETCH || kind == TR_SQUASH) return m;
+    return ((n - f) + p - 1) / p * m + m;
+}
+
+/* passes to have drawn t ms into the effect */
+static int tr_target(int kind, uint32_t t) {
+    int n, p, m, f; tr_info2(kind, &n, &p, &m, &f);
+    if (kind == TR_STRETCH || kind == TR_SQUASH) {      /* level from the 15.625 ms clock */
+        int total = kind == TR_STRETCH ? 200 : 300;
+        uint32_t e = (uint32_t)(t * 64 / 1000) * 1000 / 64;
+        if (e > (uint32_t)total) e = total;
+        if (kind == TR_SQUASH) return 16 - (int)((total - e) * 16 / total) + 1;   /* 0x40A313 */
+        return (int)(e * 16 / total) + 1;               /* passes 0..level (0x41B5E3) */
+    }
+    if (!m) return n;
+    int r = (int)(t / m) * p + f;
+    return r > n ? n : r;
+}
+
+/* 4 x 32 cells (0x41ABB0): ring k of the diamond around each cell's centre.
+ * Memory rows are bottom-up; the centres are at memory (16 + 32j, 16 + 32i). */
+static void diamond_ring(const uint32_t *src, int k, int col0, int col1) {
+    int pts[4 * 33 + 1][2], n = 0;
+    if (k == 0) { pts[n][0] = 0; pts[n][1] = 0; n++; }
+    else {
+        int dl = k, dh = 0;
+        do { if (dl < 16 && dh < 16) { pts[n][0] = dl; pts[n][1] = dh; n++; } dh++; dl--; } while (dl != 0);
+        do { if (dl >= -16 && dh < 16) { pts[n][0] = dl; pts[n][1] = dh; n++; } dl--; dh--; } while (dh != 0);
+        do { if (dl >= -16 && dh >= -16) { pts[n][0] = dl; pts[n][1] = dh; n++; } dh--; dl++; } while (dl != 0);
+        do { if (dl < 16 && dh >= -16) { pts[n][0] = dl; pts[n][1] = dh; n++; } dl++; dh++; } while (dh != 0);
+    }
+    for (int q = 0; q < n; q++)
+        for (int i = 0; i < 15; i++) {
+            int y = H - 1 - (32 * i + 16 + pts[q][1]);
+            for (int j = col0; j < col1; j++) {
+                int x = 32 * j + 16 + pts[q][0];
+                screen[y * W + x] = src[y * W + x];
+            }
+        }
+}
+
+/* in 9 / out 9: the image squeezed into h rows in the middle, black around */
+static void stretch_level(const uint32_t *src, int level) {
+    int h = level * 480 / 16, r = H - h, top = r / 2;    /* top/bottom in memory rows */
+    for (int m = 0; m < H; m++) {
+        int y = H - 1 - m;
+        if (m < top || m >= top + h) { for (int x = 0; x < W; x++) screen[y * W + x] = rgb(0, 0, 0); continue; }
+        int sm = 480 * (m - top) / h, sy = H - 1 - sm;
+        memcpy(&screen[y * W], &src[sy * W], W * 4);
+    }
+}
 
 static void cell_copy(const uint32_t *src, int x0, int x1, int k) {   /* 4x4 dither cell order */
     int dx = DITHER[k] % 640, dy = 3 - DITHER[k] / 640;              /* the DIB is bottom-up */
@@ -312,6 +383,12 @@ static void tr_apply(int kind, int k, const uint32_t *src) {
             cell_copy(src, x0, x0 + 16, j);
         }
         break;
+    case TR_DIAMOND: diamond_ring(src, k, 0, 20); break;
+    case TR_DIAMOND_SWEEP:                               /* column c runs k = s - c */
+        for (int c = 0; c < 20; c++) if (k - c >= 0 && k - c <= 32) diamond_ring(src, k - c, c, c + 1);
+        break;
+    case TR_STRETCH: stretch_level(src, k); break;
+    case TR_SQUASH: stretch_level(src, 16 - k); break;
     default: memcpy(screen, src, sizeof screen); break;
     }
 }
@@ -325,12 +402,16 @@ static int in_effect(int n) {
         enqueue(ST_TRANS, 0, 0, TR_INSTANT, 0);
         return enqueue(ST_ANIM, D_NORMAL, 800, 0, 0);
     case 10: enqueue(ST_SET, D_NORMAL, 0, 0, 0); return enqueue(ST_TRANS, 0, tr_duration(TR_COL16), TR_COL16, 0);
-    case 5: case 12: case 3:                             /* 3 (spiral) approximated */
+    case 5: case 12:
         enqueue(ST_SET, D_NORMAL, 0, 0, 0); return enqueue(ST_TRANS, 0, tr_duration(TR_DITHER4), TR_DITHER4, 0);
-    case 8: case 4:                                      /* 4 (spiral wipe) approximated */
+    case 8:
         enqueue(ST_SET, D_NORMAL, 0, 0, 0); return enqueue(ST_TRANS, 0, tr_duration(TR_WIPE_L), TR_WIPE_L, 0);
-    case 9:                                              /* 0x41B550 shutter: approximated */
-        enqueue(ST_SET, D_NORMAL, 0, 0, 0); return enqueue(ST_TRANS, 0, tr_duration(TR_WIPE_R), TR_WIPE_R, 0);
+    case 3:                                              /* 0x41ABB0: diamonds on a 32 px grid */
+        enqueue(ST_SET, D_NORMAL, 0, 0, 0); return enqueue(ST_TRANS, 0, tr_duration(TR_DIAMOND), TR_DIAMOND, 0);
+    case 4:                                              /* 0x41AEB0: the same, column by column */
+        enqueue(ST_SET, D_NORMAL, 0, 0, 0); return enqueue(ST_TRANS, 0, tr_duration(TR_DIAMOND_SWEEP), TR_DIAMOND_SWEEP, 0);
+    case 9:                                              /* 0x41B550: opens from the middle line, 200 ms */
+        enqueue(ST_SET, D_NORMAL, 0, 0, 0); return enqueue(ST_TRANS, 0, tr_duration(TR_STRETCH), TR_STRETCH, 0);
     case 31:                                             /* 0x41C9A0: copy, then wait 40 ms */
         enqueue(ST_SET, D_NORMAL, 0, 0, 0); enqueue(ST_TRANS, 0, 0, TR_INSTANT, 0);
         return enqueue(ST_WAIT, 0, 47, 0, 0);
@@ -343,12 +424,18 @@ static int in_effect(int n) {
 static int out_effect(int n) {
     int ms = 0;
     switch (n) {
-    case 0: case 31:                                     /* 0x409110 / 0x40BC20: fade to black 1 or 4 units */
-        ms += enqueue(ST_ANIM, D_BLACK, n == 0 ? 800 : 3200, 0, 0); break;
+    /* switch at 0x408F2A, table 0x409088 */
+    case 0: case 12: case 22: case 23: case 24: case 25: case 26: case 27: case 28: case 29:
+    case 31:                                             /* 0x409110 / 0x40BC20: fade to black 1 or 4 units */
+        ms += enqueue(ST_ANIM, D_BLACK, n == 31 ? 3200 : 800, 0, 0); break;
+    case 5: ms += enqueue(ST_TRANS, 0, tr_duration(TR_DITHER4), TR_DITHER4, 1); break;   /* 0x409E40 */
     case 10: ms += enqueue(ST_TRANS, 0, tr_duration(TR_COL16), TR_COL16, 1); break;
-    case 3: ms += enqueue(ST_TRANS, 0, tr_duration(TR_DITHER4), TR_DITHER4, 1); break;
-    case 8: case 4: ms += enqueue(ST_TRANS, 0, tr_duration(TR_WIPE_L), TR_WIPE_L, 1); break;
-    case 9: ms += enqueue(ST_TRANS, 0, tr_duration(TR_WIPE_R), TR_WIPE_R, 1); break;
+    case 3: ms += enqueue(ST_TRANS, 0, tr_duration(TR_DIAMOND), TR_DIAMOND, 1); break;   /* 0x409930 */
+    case 4: ms += enqueue(ST_TRANS, 0, tr_duration(TR_DIAMOND_SWEEP), TR_DIAMOND_SWEEP, 1); break; /* 0x409BD0 */
+    case 8: ms += enqueue(ST_TRANS, 0, tr_duration(TR_WIPE_L), TR_WIPE_L, 1); break;     /* 0x40A090 */
+    case 9:                                              /* 0x40A280: the back buffer squeezed to a line, 300 ms */
+        enqueue(ST_SET, D_NORMAL, 0, 0, 0);
+        ms += enqueue(ST_TRANS, 0, tr_duration(TR_SQUASH), TR_SQUASH, 0); break;
     default: break;                                      /* 11 etc.: straight to black */
     }
     ms += enqueue(ST_CLEAR, 0, 0, 0, 0);
@@ -428,9 +515,7 @@ static void steps_update(uint32_t now) {
             else if (st->kind == ST_TRANS) { tr_kind = st->op; tr_src = st->n; tr_pass = 0; }
         }
         if (st->kind == ST_TRANS) {
-            int np, per, sm; tr_info(tr_kind, &np, &per, &sm);
-            int target = sm ? (int)((now - q_start) / sm + 1) * per : np;
-            if (target > np) target = np;
+            int target = tr_target(tr_kind, now - q_start);
             while (tr_pass < target) tr_apply(tr_kind, tr_pass++, tr_src ? black_buf : back);
         }
         if ((uint32_t)(now - q_start) < (uint32_t)st->dur) break;
@@ -448,7 +533,7 @@ static void steps_finish(void) {                       /* jump to the end of eve
         if (!q_started && st->kind == ST_CLEAR) { clear_slots(); fill(clean, rgb(0,0,0)); fill(back, rgb(0,0,0)); fill(screen, rgb(0,0,0)); }
         if (st->kind == ST_TRANS) {
             if (!q_started) { tr_kind = st->op; tr_src = st->n; tr_pass = 0; }
-            int np, per, sm; tr_info(tr_kind, &np, &per, &sm);
+            int np, per, sm, f; tr_info2(tr_kind, &np, &per, &sm, &f);
             while (tr_pass < np) tr_apply(tr_kind, tr_pass++, tr_src ? black_buf : back);
         }
         if (st->kind == ST_ANIM || st->kind == ST_SET) disp = st->to;
@@ -795,6 +880,20 @@ int main(int argc, char **argv) {
     open_data(dir);
 
 #ifndef __SWITCH__
+    /* test mode: toheart-nx DIR --trans IN|OUT N MS OUT.bmp: effect N on background 1, MS ms in */
+    if (argc > 6 && strcmp(argv[2], "--trans") == 0) {
+        int out = strcmp(argv[3], "OUT") == 0, n = atoi(argv[4]);
+        uint32_t t = (uint32_t)atoi(argv[5]);
+        clear_slots(); h_bg(1);
+        if (out) { memcpy(screen, back, sizeof screen); disp = disp_from = D_NORMAL; out_effect(n); }
+        else { fill(screen, rgb(0, 0, 0)); in_effect(n); }
+        steps_update(1000); steps_update(1000 + t);
+        present();
+        SDL_Surface *s = SDL_CreateRGBSurfaceFrom(fb, W, H, 32, W * 4, 0xFF0000, 0xFF00, 0xFF, 0);
+        int r = SDL_SaveBMP(s, argv[6]);
+        SDL_FreeSurface(s);
+        return r;
+    }
     /* test mode: toheart-nx DIR --shot OUT.bmp PRESSES  (choices take the first option) */
     if (argc > 4 && strcmp(argv[2], "--shot") == 0) {
         start_game();
