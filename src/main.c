@@ -1673,7 +1673,7 @@ static const uint8_t *exe_str(uint32_t table, int i) {
     return exe_ptr((uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24));
 }
 /* the box a menu item covers, for the mouse (0x403B40 keeps it per item) */
-static int mt_x0, mt_y0, mt_x1, mt_y1;
+static int mt_x0, mt_y0, mt_x1, mt_y1, mt_end_y;
 static void mt_glyph(void *ctx, int g, int x, int y, int colour, int shadow) {
     if (x < mt_x0) mt_x0 = x;
     if (y < mt_y0) mt_y0 = y;
@@ -1693,15 +1693,16 @@ static void menu_text(const uint8_t *s, int x, int y, int colour) {   /* msg_run
         lx = t.x; ly = t.y;
         if (text_run(&t, 1) == TEXT_END) break;
     }
-    (void)lx; (void)ly;
+    (void)lx; (void)ly; mt_end_y = t.y;
     if (mt_x1 < 0) { mt_x0 = t.margin; mt_y0 = t.y - 30; mt_x1 = mt_x0 + 24; mt_y1 = mt_y0 + 24; }   /* the blank item */
 }
 
-enum { M_NONE, M_RCLICK, M_SLOTS, M_TITLE, M_HIDE, M_TOP };
+enum { M_NONE, M_RCLICK, M_SLOTS, M_TITLE, M_HIDE, M_TOP, M_CONFIRM, M_NOTE };
 static int menu = M_NONE, menu_cur, menu_n, menu_slots_save, menu_ret, game_slot, quit_req;
 static uint32_t textl_save[W * H];
 static int menu_state_save;
 static int menu_rect[8][4];
+static uint32_t confirm_q, note_msg; static int note_x, note_y, confirm_what;
 static void menu_keep(int i) { menu_rect[i][0] = mt_x0; menu_rect[i][1] = mt_y0; menu_rect[i][2] = mt_x1; menu_rect[i][3] = mt_y1 + 6; }
 
 static void menu_draw(void) {
@@ -1725,20 +1726,33 @@ static void menu_draw(void) {
             }
             menu_text(exe_str(0x4290D8, k), 96, 56 + k * 86, k == menu_cur ? 0xE5 : 0xE6);
             uint8_t d[9028];
-            if (sav_read(k, d)) {                      /* name (0xCC) and the time it was saved */
+            if (sav_read(k, d) && !d[0x1BA]) {         /* 0x404F40: name (0xCC) and the time it was saved */
                 int x = 272;
                 for (int i = 0; i < 6; i++, x += 24) { int v = get16(d + 0xCC + i * 2); if (v != 0xFFFF) glyph_cb(NULL, v - 1, x, 56 + k * 86, k == menu_cur ? 0xE5 : 0xE6, 0xE4); }
-                char tbuf[32];
-                snprintf(tbuf, sizeof tbuf, "%04d %02d %02d  %02d %02d", get16(d + 0x1B2), d[0x1B4], d[0x1B5], d[0x1B6], d[0x1B7]);
-                int xx = 272;
-                for (const char *q = tbuf; *q; q++, xx += 16) { int g = ascii_glyph(*q); if (g >= 0) glyph_cb(NULL, g, xx, 86 + k * 86, k == menu_cur ? 0xE5 : 0xE6, 0xE4); }
-            } else menu_text(exe_ptr(0x429BC0), 272, (k + 1) * 86 - 22, k == menu_cur ? 0xE5 : 0xE6);
+                /* 0x414980: "%!2d月%!2d日%!2d時%!2d分", digits space-padded to two cells */
+                static const int SEP[4] = {0x02E6, 0x06CD, 0x0403, 0x0786};   /* 0x429BB2.. */
+                int val[4] = {d[0x1B4], d[0x1B5], d[0x1B6], d[0x1B7]}, xx = 272, col = k == menu_cur ? 0xE5 : 0xE6;
+                for (int j = 0; j < 4; j++) {
+                    if (val[j] >= 10) glyph_cb(NULL, ascii_glyph('0' + val[j] / 10 % 10), xx, (k + 1) * 86, col, 0xE4);
+                    glyph_cb(NULL, ascii_glyph('0' + val[j] % 10), xx + 24, (k + 1) * 86, col, 0xE4);
+                    glyph_cb(NULL, SEP[j] - 1, xx + 48, (k + 1) * 86, col, 0xE4);
+                    xx += 72;
+                }
+            } else menu_text(exe_ptr(0x429BC0), 272, (k + 1) * 86, k == menu_cur ? 0xE5 : 0xE6);
         }
     } else if (menu == M_TITLE) {                      /* 0x429150 at (236, 280): 続きから / 初めから */
         for (int i = 0; i < menu_n; i++) {
             menu_text(exe_str(0x429150, i), 236, 280 + i * 34, i == menu_cur ? 0xE5 : 0xE6);
             menu_keep(i);
         }
+    } else if (menu == M_CONFIRM) {                    /* 0x410240: question, よろしいですか？, はい/いいえ */
+        menu_text(exe_ptr(confirm_q), 224, 144, 0xE5);
+        menu_text(exe_ptr(0x429370), 224, mt_end_y, 0xE5);
+        int y = mt_end_y + 8;
+        for (int i = 0; i < 2; i++) { menu_text(exe_str(0x4293A0, i), 272, y + i * 34, i == menu_cur ? 0xE5 : 0xE6); menu_keep(i); }
+    } else if (menu == M_NOTE) {
+        menu_text(exe_ptr(note_msg), note_x, note_y, 0xE5);
+        menu_rect[0][0] = 0; menu_rect[0][1] = 0; menu_rect[0][2] = W; menu_rect[0][3] = H;
     } else if (menu == M_TOP) {                        /* 0x40DD40: 0x429070 at (240, 280); item 5 is blank at (416, 252) */
         for (int i = 0; i < menu_n; i++) {
             menu_text(exe_str(0x429070, i), 240, 280 + i * 34, i == menu_cur ? 0xE5 : 0xE6);
@@ -1771,6 +1785,7 @@ static int menu_key(int act) {                         /* act: 1 A, 2 up, 3 down
         if (menu == M_SLOTS && menu_ret == M_RCLICK) { menu = M_RCLICK; menu_n = 8; menu_cur = menu_slots_save ? 2 : 1; menu_draw(); }
         else if (menu == M_SLOTS && menu_ret == M_TOP) { menu = M_TOP; menu_n = 6; menu_cur = 0; menu_draw(); }
         else if (menu == M_TITLE) { menu = M_SLOTS; menu_n = 5; menu_cur = game_slot; menu_draw(); }
+        else if (menu == M_CONFIRM || menu == M_NOTE) { menu = M_TOP; menu_n = 6; menu_cur = 0; menu_draw(); }
         else if (menu != M_TOP) menu_close();
         return 1;
     }
@@ -1789,18 +1804,55 @@ static int menu_key(int act) {                         /* act: 1 A, 2 up, 3 down
         else if (menu_ret == M_TOP) {                  /* 0x406490: the slot this game will use */
             uint8_t d[9028];
             game_slot = k;
-            if (sav_read(k, d)) { menu = M_TITLE; menu_n = 2; menu_cur = 0; menu_draw(); }
+            if (sav_read(k, d) && !d[0x1BA]) { menu = M_TITLE; menu_n = 2; menu_cur = 0; menu_draw(); }
             else new_game();
         } else {
             uint8_t d[9028];
-            if (sav_read(k, d)) { menu = M_NONE; memset(textl, 0, sizeof textl); memset(textl_save, 0, sizeof textl_save); game_load(k); }
+            if (sav_read(k, d) && !d[0x1BA]) { menu = M_NONE; memset(textl, 0, sizeof textl); memset(textl_save, 0, sizeof textl_save); game_load(k); }
         }
     } else if (menu == M_TITLE) {                      /* 続きから / 初めから for the chosen slot */
         menu = M_NONE; memset(textl, 0, sizeof textl); memset(textl_save, 0, sizeof textl_save);
         if (menu_cur == 0) game_load(game_slot); else new_game();
+    } else if (menu == M_CONFIRM) {
+        if (menu_cur == 0 && confirm_what == 1) {      /* 0x406A40: every slot and the system file back to new */
+            /* 0x40FCB0 takes the current state into the save buffer (0x436F90), then the
+             * variables (0x120, 208 bytes) and flags (0x1FE, 128) are cleared, 0x1AF and
+             * 0x1BA ("no data") set to 1 and the default names put at 0xB4 */
+            static uint8_t tpl[9028];
+            if (gs_have) memcpy(tpl, gs_snap, sizeof tpl); else memset(tpl, 0, sizeof tpl);
+            memset(tpl + 0x120, 0, 208); memset(tpl + 0x1FE, 0, 128);
+            tpl[0x1AF] = 1; tpl[0x1BA] = 1;
+            for (int k = 0; k < 5; k++) {
+                const uint8_t *pp = exe_ptr(0x42ACF8 + k * 4);
+                const uint8_t *dn = pp ? exe_ptr((uint32_t)(pp[0] | pp[1] << 8 | pp[2] << 16 | (uint32_t)pp[3] << 24)) : NULL;
+                for (int j = 0; j < 6 && dn; j++) { int v = dn[j * 2] << 8 | dn[j * 2 + 1]; put16(tpl + 0xB4 + (k * 6 + j) * 2, v == 258 ? 0xFFFF : v); }
+            }
+            static const int SLOT[6] = {0, 1, 2, 3, 4, 99};
+            for (int k = 0; k < 6; k++) {
+                uint8_t d[9028]; memcpy(d, tpl, sizeof d);
+                time_t tt = time(NULL); struct tm *tm = localtime(&tt);
+                put16(d + 0x1B2, tm->tm_year + 1900);
+                d[0x1B4] = (uint8_t)(tm->tm_mon + 1); d[0x1B5] = (uint8_t)tm->tm_mday;
+                d[0x1B6] = (uint8_t)tm->tm_hour; d[0x1B7] = (uint8_t)tm->tm_min; d[0x1B8] = (uint8_t)tm->tm_sec;
+                sav_encode(d);
+                char path[1100]; snprintf(path, sizeof path, "%s/LVNS3_%02d.SAV", save_dir, SLOT[k]);
+                FILE *f = fopen(path, "wb"); if (f) { fwrite(d, 1, 9028, f); fclose(f); }
+            }
+            for (int k = 0; k < 5; k++) {              /* 0x41FC10: the default names */
+                const uint8_t *pp = exe_ptr(0x42ACF8 + k * 4);
+                const uint8_t *dn = pp ? exe_ptr((uint32_t)(pp[0] | pp[1] << 8 | pp[2] << 16 | (uint32_t)pp[3] << 24)) : NULL;
+                for (int j = 0; j < 6 && dn; j++) { int v = dn[j * 2] << 8 | dn[j * 2 + 1]; names[k * 6 + j] = v == 258 ? 0xFFFF : (uint16_t)v; }
+            }
+            game_slot = 0;
+            note_msg = 0x4294A0; note_x = 216; note_y = 300;
+            menu = M_NOTE; menu_n = 1; menu_cur = 0; menu_draw();
+        } else { menu = M_TOP; menu_n = 6; menu_cur = 0; menu_draw(); }
+    } else if (menu == M_NOTE) {
+        menu = M_TOP; menu_n = 6; menu_cur = 0; menu_draw();
     } else if (menu == M_TOP) {                        /* 0x40DD80 */
         switch (menu_cur) {
         case 0: menu_slots_save = 0; menu_ret = M_TOP; menu = M_SLOTS; menu_n = 5; menu_cur = game_slot; menu_draw(); break;
+        case 1: confirm_q = 0x429478; confirm_what = 1; menu = M_CONFIRM; menu_n = 2; menu_cur = 1; menu_draw(); break;
         case 3: font_cycle(); menu_draw(); break;     /* 0x4148F0 */
         case 4: quit_req = 1; break;
         default: break;                                /* 1 0x406A40, 2 0x410A90, 5 0x406C70: not done yet */
