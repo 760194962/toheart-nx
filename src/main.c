@@ -106,14 +106,35 @@ static int chan(int state, int c, int is_text) {
     }
 }
 
+static int shake_dx, shake_dy;                         /* quake offset, image coordinates */
+static int zoom_dir = -1;                              /* effect 30: 1 in, 0 out, -1 off */
+static uint32_t zoom_t0;
+
 static void present(void) {
+    int zx = 0, zy = 0;
+    if (zoom_dir >= 0) {                               /* 0x41C640 / 0x40B8A0: StretchDIBits of a centred rect */
+        uint32_t e = now_ms - zoom_t0;
+        if (e > 1200) e = 1200;
+        uint32_t r = zoom_dir ? 1200 - e : e;
+        zx = (int)(r * 320 / 1200); zy = (int)(r * 240 / 1200);
+    }
     int p = 256;                                       /* progress 0..256 */
     if (anim_dur) {
         uint32_t e = now_ms - anim_start;
         p = e >= anim_dur ? 256 : (int)(e * 256 / anim_dur);
     }
     for (int i = 0; i < W * H; i++) {
-        uint32_t t = textl[i], c = t ? t : screen[i];
+        int sx = i % W + shake_dx, sy = i / W - shake_dy;     /* quake offset */
+        if (shake_dx || shake_dy) {
+            if (sx < 0 || sx >= W || sy < 0 || sy >= H) { fb[i] = rgb(0, 0, 0); continue; }
+        }
+        int si = (shake_dx || shake_dy) ? sy * W + sx : i;
+        if (zoom_dir >= 0) {
+            int ww = W - 2 * zx, hh = H - 2 * zy;
+            if (ww <= 0 || hh <= 0) { fb[i] = rgb(0, 0, 0); continue; }
+            si = (zy + (i / W) * hh / H) * W + zx + (i % W) * ww / W;
+        }
+        uint32_t t = textl[si], c = t ? t : screen[si];
         int out[3];
         for (int k = 0; k < 3; k++) {
             int v = c >> (16 - 8 * k) & 0xFF;
@@ -294,8 +315,10 @@ static void h_trace(void *ctx, const char *m) { (void)ctx; snprintf(last_trace, 
 
 /* ---------------- display steps (fades, waits, scene changes) ---------------- */
 
-enum { ST_ANIM, ST_WAIT, ST_SCENE, ST_TRANS, ST_SET, ST_CLEAR, ST_MUSIC, ST_ACT };
-enum { ACT_SHOWBACK, ACT_ERASE, ACT_CHR, ACT_PALMARK };
+enum { ST_ANIM, ST_WAIT, ST_SCENE, ST_TRANS, ST_SET, ST_CLEAR, ST_MUSIC, ST_ACT, ST_ZOOM };
+enum { ACT_SHOWBACK, ACT_ERASE, ACT_CHR, ACT_PALMARK, ACT_SHAKE, ACT_SE_LOAD, ACT_FRAME, ACT_SE_PLAY, ACT_SE_STOP, ACT_CLOCK, ACT_BLANK };
+static void act_more(int act, int a, int b);
+static void se_load(int n);
 typedef struct { int kind, to, dur, op, n; } Step;
 static Step q[32];
 static int qh, qt, q_started;
@@ -556,6 +579,9 @@ static void do_act(int act, int a, int b) {
     case ACT_ERASE: h_bg_erase(a); break;
     case ACT_CHR: h_chr(a, b); break;
     case ACT_PALMARK: pal_mark(a); break;
+    case ACT_SHAKE: shake_dx = a; shake_dy = b; break;
+    case ACT_SE_LOAD: se_load(a); break;
+    default: act_more(act, a, b); break;
     }
 }
 
@@ -572,13 +598,19 @@ static void steps_update(uint32_t now) {
             else if (st->kind == ST_CLEAR) { clear_slots(); pal_cur[0] = pal_cur[1] = -1; shown_bg = shown_v = shown_h = 0xFF; fill(clean, rgb(0,0,0)); fill(back, rgb(0,0,0)); fill(screen, rgb(0,0,0)); }
             else if (st->kind == ST_TRANS) { tr_kind = st->op; tr_src = st->n; tr_pass = 0; tr_region(st->to); }
             else if (st->kind == ST_ACT) do_act(st->to, st->op, st->n);
+            else if (st->kind == ST_ZOOM) {                /* zoom + palette fade, 1200 ms */
+                zoom_dir = st->op; zoom_t0 = now;
+                disp_from = st->op ? D_BLACK : D_NORMAL; disp = st->op ? D_NORMAL : D_BLACK;
+                anim_start = now; anim_dur = 1200;
+            }
         }
         if (st->kind == ST_TRANS) {
             int target = tr_target(tr_kind, now - q_start);
             while (tr_pass < target) tr_apply(tr_kind, tr_pass++, tr_src ? black_buf : back);
         }
         if ((uint32_t)(now - q_start) < (uint32_t)st->dur) break;
-        if (st->kind == ST_ANIM) { disp_from = disp; anim_dur = 0; }
+        if (st->kind == ST_ANIM || st->kind == ST_ZOOM) { disp_from = disp; anim_dur = 0; }
+        if (st->kind == ST_ZOOM) zoom_dir = -1;
         qh++; q_started = 0;
     }
     if (qh >= qt) qh = qt = 0;
@@ -590,6 +622,7 @@ static void steps_finish(void) {                       /* jump to the end of eve
         if (!q_started && st->kind == ST_SCENE) scene_load(st->op, st->n);
         if (!q_started && st->kind == ST_MUSIC) mus_do(st->to, st->n, 1);
         if (!q_started && st->kind == ST_ACT) do_act(st->to, st->op, st->n);
+        if (st->kind == ST_ZOOM) { disp = st->op ? D_NORMAL : D_BLACK; zoom_dir = -1; }
         if (!q_started && st->kind == ST_CLEAR) { clear_slots(); pal_cur[0] = pal_cur[1] = -1; shown_bg = shown_v = shown_h = 0xFF; fill(clean, rgb(0,0,0)); fill(back, rgb(0,0,0)); fill(screen, rgb(0,0,0)); }
         if (st->kind == ST_TRANS) {
             if (!q_started) { tr_kind = st->op; tr_src = st->n; tr_pass = 0; tr_region(st->to); }
@@ -680,6 +713,211 @@ static int msg_chr3(int op, const uint8_t *a) {
     return ms;
 }
 
+/* ---- sound-effect buffer (0x401A20): one effect loaded at a time ---- */
+static int se_cur = 0xFF;                              /* 0x434D43 */
+static void se_load(int n) {
+    char name[20];
+    snprintf(name, sizeof name, "TH_VD%02d.P16", n);
+    size_t len;
+    uint8_t *d = pak_read_name(&dat, name, &len);
+    if (d) { audio_se_load((const int16_t *)d, len / 2); free(d); se_cur = n; }
+}
+
+/* ---- quake (0x408280): the whole screen, text included, jolted by 16 px steps
+ * from a table (n % 10 picks it), 40 ms each (46.9 with GetTickCount), the
+ * uncovered strip black; n / 10 picks a sound effect, after which the effect
+ * that was loaded before is loaded again. */
+static const int8_t QUAKE0[] = {16,16, -16,-16, 16,-16, -16,16, 16,16, 16,-16, 16,16, -16,-16, 16,-16, -16,16, 16,16, 16,-16, 0,0};
+static const int8_t QUAKE1[] = {16,16, -16,-16, 16,-16, -16,16, 16,16, 16,-16, 0,0};
+static const int8_t QUAKE2[] = {16,16, -16,-16, 16,-16, 0,0};
+static const int8_t QUAKE3[] = {16,16, -16,-16, 0,0};
+static const int8_t QUAKE_X[] = {0,16, 0,0};           /* 0x425F88: other n */
+static int quake(int n) {
+    static const int SE[10] = {-1, 18, 31, 3, 2, 1, 39, 39, 39, 39};
+    const int8_t *t = n % 10 == 0 ? QUAKE0 : n % 10 == 1 ? QUAKE1 : n % 10 == 2 ? QUAKE2 : n % 10 == 3 ? QUAKE3 : QUAKE_X;
+    int se = n / 10 < 10 ? SE[n / 10] : 39, prev = se_cur, ms = 0;
+    if (se >= 0) { se_load(se); audio_se_play(1, 0); }
+    for (;; t += 2) {
+        int last = t[0] == 0 && t[1] == 0;
+        /* memory offset dy*640+dx: the picture moves left by dx and down by dy */
+        ms += enqueue(ST_ACT, ACT_SHAKE, last ? 0 : 47, t[0], t[1]);
+        if (last) break;
+    }
+    if (se >= 0 && prev != 0xFF) enqueue(ST_ACT, ACT_SE_LOAD, 0, prev, 0);
+    return ms;
+}
+
+/* ---------------- calendar (date_set 0x404650) and clock (time_set 0x4042F0) ----------------
+ * The calendar is drawn the 8-bit way, in palette indices with the CBAK palette:
+ * pages of 242 x 306 are made in the back buffer (day d at x = 0, d+1 at x = 242),
+ * the page-turn frames CBAK_00..07 go onto the front and their pixels 209 / 211
+ * are filled from page 0 / page 1 (0x404BB0). Frames are kept as pictures and
+ * shown by the step queue, 100 ms apart (109.4 with GetTickCount). */
+static uint8_t cal_front[W * H], cal_back[W * H], cal_pal[256][3];
+static uint32_t *cal_frames[80];
+static int cal_nframes;
+static const int16_t CAL_POS[8][2] = {{192,80},{192,80},{192,80},{192,56},{192,24},{192,24},{440,24},{584,24}};  /* 0x425318 */
+
+static void cal_draw(uint8_t *buf, const char *name, int x, int y, int setpal) {   /* 0x40BDA0 */
+    LF2Image img;
+    if (load_lf2(name, &img) != 0) { snprintf(last_trace, sizeof last_trace, "missing %s", name); return; }
+    if (setpal) memcpy(cal_pal, img.pal, sizeof cal_pal);
+    for (int yy = 0; yy < img.h; yy++)
+        for (int xx = 0; xx < img.w; xx++) {
+            int px = x + img.x + xx, py = y + img.y + yy;
+            uint8_t c = img.pixels[yy * img.w + xx];
+            if (px < 0 || py < 0 || px >= W || py >= H || (int)c == img.trans) continue;
+            buf[py * W + px] = c;
+        }
+    lf2_free(&img);
+}
+
+/* 0x404C80: the page for day d (1 = March 1st) at x = slot * 242 of the back buffer */
+static void cal_page(int d, int slot) {
+    int x = slot * 242, month, day, red = 0;
+    char name[20];
+    if (d - 1 < 31) { month = 3; day = d; if (day == 20) red = 1; }            /* 春分の日 */
+    else if (d - 32 < 30) { month = 4; day = d - 31; if (day == 29) red = 1; } /* 天皇誕生日 */
+    else { month = 5; day = d - 61; if (day == 3 || day == 5) red = 1; }        /* 憲法記念日, こどもの日 */
+    int wd = (d - 1 + 6) % 7, tens = day / 10, ones = day % 10;
+    if (tens > 3) tens = 0;
+    snprintf(name, sizeof name, "CMON_%02d.LF2", month); cal_draw(cal_back, name, x, 0, 0);
+    if (!tens) { snprintf(name, sizeof name, "CLNO_%02d.LF2", ones); cal_draw(cal_back, name, x + 65, 106, 0); }
+    else {
+        snprintf(name, sizeof name, "CSNO_%02d.LF2", tens); cal_draw(cal_back, name, x + 36, 108, 0);
+        snprintf(name, sizeof name, "CSNO_%02d.LF2", ones); cal_draw(cal_back, name, x + 122, 108, 0);
+    }
+    snprintf(name, sizeof name, "CWEEK_%02d.LF2", wd); cal_draw(cal_back, name, x + 82, 257, 0);
+    int shift = (wd == 0 || red) ? 26 : wd == 6 ? 52 : 0;                     /* Sunday/holiday red, Saturday blue */
+    if (shift)
+        for (int y = 0; y < 306; y++)
+            for (int xx = 0; xx < 242; xx++) { uint8_t *c = &cal_back[y * W + x + xx]; if (*c < 26) *c += shift; }
+}
+
+static void cal_frame(int k) {                         /* 0x404BB0 for k < 6, a plain draw for 6, 7 */
+    char name[20];
+    snprintf(name, sizeof name, "CBAK_%02d.LF2", k);
+    cal_draw(cal_front, name, CAL_POS[k][0], CAL_POS[k][1], 0);
+    if (k >= 6) return;
+    for (int y = 0; y < 306; y++)                      /* front (199, 88): 209 -> page 0, 211 -> page 1 */
+        for (int x = 0; x < 242; x++) {
+            uint8_t *c = &cal_front[(88 + y) * W + 199 + x];
+            if (*c == 209) *c = cal_back[y * W + x];
+            else if (*c == 211) *c = cal_back[y * W + x + 242];
+        }
+}
+
+static int cal_snap(void) {                            /* queue the front as it is now */
+    if (cal_nframes >= 80) return 0;
+    uint32_t *f = malloc(sizeof(uint32_t) * W * H);
+    for (int i = 0; i < W * H; i++) {
+        uint8_t c = cal_front[i];
+        f[i] = c >= 0xE4 ? pal_text(c) : rgb(cal_pal[c][0], cal_pal[c][1], cal_pal[c][2]);
+    }
+    cal_frames[cal_nframes] = f;
+    return enqueue(ST_ACT, ACT_FRAME, 0, cal_nframes++, 0);
+}
+
+static int se_enabled = 1;                             /* !0x434D44 */
+
+static void act_more(int act, int a, int b) {
+    (void)b;
+    switch (act) {
+    case ACT_FRAME: if (a < cal_nframes) memcpy(screen, cal_frames[a], sizeof screen); break;
+    case ACT_SE_PLAY: audio_se_play(1, 0); break;
+    case ACT_SE_STOP: audio_se_unload(); se_cur = 0xFF; break;
+    case ACT_CLOCK: {                                  /* OC_nn into the back buffer at x 160 */
+        char name[16]; LF2Image img;
+        snprintf(name, sizeof name, "OC_%02d.LF2", a);
+        if (load_lf2(name, &img) == 0) { blit(back, &img, 160 + img.x, img.y, (const uint8_t (*)[3])img.pal); lf2_free(&img); }
+        break;
+    }
+    case ACT_BLANK:                                    /* 0x403C40 / 0x403CB0 and pal_restore */
+        fill(screen, rgb(0, 0, 0)); fill(back, rgb(0, 0, 0)); memset(textl, 0, sizeof textl);
+        break;
+    }
+}
+
+static int date_set(int n) {
+    uint8_t *v = vm.var;
+    if (n == 0xF0) { v[0xAB] = 3; v[0xAC] = 0; v[0xAD] = 1; return 0; }
+    for (int i = 0; i < cal_nframes; i++) free(cal_frames[i]);
+    cal_nframes = 0;
+    int old = v[0xAB], ms = 0;
+    if (n != 0) {
+        if (n == 0xF1) n = old + 1;
+        v[0xAB] = (uint8_t)n; v[0xAD] = (uint8_t)((n + 5) % 7);
+        if (old >= n) { enqueue(ST_ACT, ACT_BLANK, 0, 0, 0); enqueue(ST_SET, D_NORMAL, 0, 0, 0); return 0; }
+    }
+    enqueue(ST_ACT, ACT_BLANK, 0, 0, 0);
+    enqueue(ST_SET, D_BLACK, 0, 0, 0);                 /* 0x40FB80 */
+    memset(cal_front, 0xE4, sizeof cal_front); memset(cal_back, 0xE4, sizeof cal_back);
+    cal_page(n == 0 ? old : old, 0);
+    cal_draw(cal_front, "CBAK.LF2", 0, 0, 1);
+    cal_frame(0);
+    cal_snap();
+    ms += enqueue(ST_ZOOM, 0, 1200, 1, 0);            /* in 30 */
+    if (n != 0) {
+        int prev = se_cur;
+        if (se_enabled) se_load(5);
+        for (int d = old; d < n; d++) {
+            memset(cal_back, 0xE4, sizeof cal_back);
+            cal_page(d, 0); cal_page(d + 1, 1);
+            for (int k = 0; k < 8; k++) {
+                if (k == 3 && se_enabled) enqueue(ST_ACT, ACT_SE_PLAY, 0, 0, 0);
+                cal_frame(k);
+                cal_snap();
+                ms += enqueue(ST_WAIT, 0, 110, 0, 0);
+            }
+        }
+        if (se_enabled && prev != 0xFF) enqueue(ST_ACT, ACT_SE_LOAD, 0, prev, 0);
+    }
+    ms += enqueue(ST_WAIT, 0, 1200, 0, 0);            /* 0x4040A0(120): a click ends it */
+    ms += enqueue(ST_ZOOM, 0, 1200, 0, 0);            /* out 30 */
+    enqueue(ST_ACT, ACT_BLANK, 0, 0, 0);
+    enqueue(ST_SET, D_NORMAL, 0, 0, 0);
+    return ms;
+}
+
+/* chr_fade for the clock column with the wait argument w (0x419820(2, w)): 8 steps of
+ * just over 2w x 10 ms */
+static int clock_fade(int w) {
+    int step = ((w * 2 * 10) * 64 / 1000 + 1) * 1000 / 64;
+    return enqueue(ST_TRANS, 3, step * 8, TR_DITHER4, 0);
+}
+
+static int time_set(int n) {
+    uint8_t *v = vm.var;
+    static const uint8_t QUIET[] = {1, 4, 7, 10, 12, 14, 17};   /* no chime at these */
+    int ms = 0, chime = 1, show;
+    if (n == 0xF0) { v[0xAE] = 0; v[0xAF] = 0; return 0; }
+    if (n == 0xF1) show = v[0xAE];
+    else {
+        int old = v[0xAE];
+        v[0xAE] = (uint8_t)n;
+        if (old >= n) return 0;
+        if (disp == D_DIM) ms += enqueue(ST_ANIM, D_NORMAL, 300, 0, 0);
+        for (int i = old; i <= n; i++) {
+            enqueue(ST_ACT, ACT_CLOCK, 0, i, 0);
+            if (i == old) { ms += clock_fade(4); ms += enqueue(ST_WAIT, 0, 300, 0, 0); }
+            else ms += clock_fade(1);
+        }
+        show = n;
+    }
+    if (n == 0xF1) {
+        if (disp == D_DIM) ms += enqueue(ST_ANIM, D_NORMAL, 300, 0, 0);
+        enqueue(ST_ACT, ACT_CLOCK, 0, show, 0);
+        ms += clock_fade(4);
+    }
+    for (size_t i = 0; i < sizeof QUIET; i++) if (QUIET[i] == show) chime = 0;
+    if (chime && se_enabled) { se_load(23); audio_se_play(1, 0); }
+    ms += enqueue(ST_WAIT, 0, 1200, 0, 0);
+    if (chime && se_enabled) enqueue(ST_ACT, ACT_SE_STOP, 0, 0, 0);
+    enqueue(ST_ACT, ACT_ERASE, 0, 3, 0);
+    ms += clock_fade(4);
+    return ms;
+}
+
 /* one media/screen opcode, from the bytecode or from a message */
 static int cmd(void *ctx, int op, const uint8_t *a) {
     (void)ctx;
@@ -737,15 +975,11 @@ static int cmd(void *ctx, int op, const uint8_t *a) {
         else mus_queue = a[0];
         return 0;
     /* sound effect buffer (0x401A20 ...) */
-    case 0xA0: {
-        char name[20];
-        snprintf(name, sizeof name, "TH_VD%02d.P16", a[0]);
-        size_t len;
-        uint8_t *d = pak_read_name(&dat, name, &len);
-        if (d) { audio_se_load((const int16_t *)d, len / 2); free(d); }
-        return 0;
-    }
-    case 0xA1: audio_se_unload(); return 0;
+    case 0xA0: se_load(a[0]); return 0;
+    case 0xA1: audio_se_unload(); se_cur = 0xFF; return 0;
+    case 0xBC: case 0x92: return quake(a[0]);         /* 0x408280 */
+    case 0x32: case 0xF5: return date_set(a[0]);
+    case 0x33: case 0xF6: return time_set(a[0]);
     case 0xA2: audio_se_play(a[0], 0); return 0;                 /* loops (0 = endless) */
     case 0xA7: audio_se_play(a[0], a[1] * 20); return 0;         /* with a fade-in */
     case 0xA3: { int ms = audio_se_remaining_ms(); return ms > 2000 ? 2000 : ms > 0 ? ms : 0; }
@@ -1083,6 +1317,27 @@ int main(int argc, char **argv) {
         present();
         SDL_Surface *s = SDL_CreateRGBSurfaceFrom(fb, W, H, 32, W * 4, 0xFF0000, 0xFF00, 0xFF, 0);
         int r = SDL_SaveBMP(s, argv[6]);
+        SDL_FreeSurface(s);
+        return r;
+    }
+    /* test mode: toheart-nx DIR --cmd OP A0 A1 VARAB VARAE MS OUT.bmp: one command on background 1 */
+    if (argc > 9 && strcmp(argv[2], "--cmd") == 0) {
+        uint8_t a[8] = {0};
+        a[0] = (uint8_t)strtol(argv[4], NULL, 0); a[1] = (uint8_t)strtol(argv[5], NULL, 0);
+        vm.var[0xAB] = (uint8_t)atoi(argv[6]); vm.var[0xAE] = (uint8_t)atoi(argv[7]);
+        clear_slots(); h_bg(1); memcpy(screen, back, sizeof screen); disp = disp_from = D_NORMAL;
+        now_ms = 1000; cmd(NULL, (int)strtol(argv[3], NULL, 0), a);
+        if (getenv("DUMPFRAMES"))
+            for (int i = 0; i < cal_nframes; i++) {
+                char fn[64]; snprintf(fn, sizeof fn, "/tmp/frame%02d.bmp", i);
+                SDL_Surface *s = SDL_CreateRGBSurfaceFrom(cal_frames[i], W, H, 32, W * 4, 0xFF0000, 0xFF00, 0xFF, 0);
+                SDL_SaveBMP(s, fn); SDL_FreeSurface(s);
+            }
+        steps_update(1000); steps_update(1000 + (uint32_t)atoi(argv[8]));
+        now_ms = 1000 + (uint32_t)atoi(argv[8]);
+        present();
+        SDL_Surface *s = SDL_CreateRGBSurfaceFrom(fb, W, H, 32, W * 4, 0xFF0000, 0xFF00, 0xFF, 0);
+        int r = SDL_SaveBMP(s, argv[9]);
         SDL_FreeSurface(s);
         return r;
     }

@@ -158,19 +158,6 @@ int vm_run(Vm *vm) {
             if (load(vm, id, e) != 0) return VM_ERROR;
             break;
         }
-        case 0x32:                                     /* date (0x404650); calendar animation not drawn yet */
-            if (a[0] == 0xF0) { vm->var[0xAB] = 3; vm->var[0xAC] = 0; vm->var[0xAD] = 1; }
-            else if (a[0] != 0) {
-                int d = a[0] == 0xF1 ? vm->var[0xAB] + 1 : a[0];
-                vm->var[0xAB] = (uint8_t)d;
-                vm->var[0xAD] = (uint8_t)((d + 5) % 7);
-            }
-            break;
-        case 0x33:                                     /* time of day (0x4042F0); clock animation not drawn yet */
-            if (a[0] == 0xF0) { vm->var[0xAE] = 0; vm->var[0xAF] = 0; }
-            else if (a[0] == 0xF1) vm->var[0xAE]++;
-            else vm->var[0xAE] = a[0];
-            break;
         case 0x23: {                                   /* wait_ticks(n): until more than n*10 ms (GetTickCount) */
             if (!a[0]) break;
             int ms = (a[0] * 10 * 64 / 1000 + 1) * 1000 / 64;
@@ -214,7 +201,7 @@ int vm_run(Vm *vm) {
         case 0x69: case 0x6A: vm->msg = a[0]; vm->msg_op = op; return VM_MSG;   /* 6A: show_back afterwards */
         default:                                       /* media / screen: handled by the engine */
             if ((op >= 0x3C && op <= 0x4B) || (op >= 0x70 && op <= 0x7D) || (op >= 0x80 && op <= 0x88) || (op >= 0xA0 && op <= 0xA8) ||
-                op == 0x6B || op == 0x25 || (op >= 0x90 && op <= 0x9A)) {
+                op == 0x6B || op == 0x25 || op == 0x32 || op == 0x33 || (op >= 0x90 && op <= 0x9A)) {
                 int ms = vm->host.cmd(vm->host.ctx, op, a);
                 if (ms > 0) { vm->wait_ms = ms; return VM_WAIT; }
             }
