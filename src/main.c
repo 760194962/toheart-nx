@@ -283,7 +283,7 @@ static void blood_drip_step(int k);
 static void title2_load(void);
 static void hist_add(int scn_id, int msg_id);
 static uint8_t gs_flags[512];                          /* 0x1FE..0x3FD in save (0x434E3E) */
-static int can_skip, skip_mode, auto_skip;             /* 0x43BDFC, 0x43BE70, 0x43C264 */
+static int can_skip, skip_mode, auto_skip, ctrl_skip;  /* 0x43BDFC, 0x43BE70, 0x43C264 */
 static int prev_scn_id = -1;
 
 static int h_load_script(void *ctx, int id, Scn *out) {
@@ -574,7 +574,7 @@ static void tr_apply(int kind, int k, const uint32_t *src) {
     }
 }
 
-static int skipping(void) { return in_game && (skip_mode || (auto_skip && can_skip)); }
+static int skipping(void) { return in_game && (ctrl_skip || skip_mode || (auto_skip && can_skip)); }
 /* in effect n -> queue; returns ms */
 static int enqueue(int kind, int to, int dur, int op, int n);
 static int in_effect(int n) {
@@ -1677,14 +1677,28 @@ static void move_choice(int d) {
     draw_choices();
 }
 
+enum {
+    M_NONE, M_RCLICK, M_SLOTS, M_TITLE, M_HIDE, M_TOP, M_CONFIRM, M_NOTE,
+    M_ALB_MAIN, M_ALB_VMENU, M_ALB_INFO, M_ALB_SORT, M_ALB_SORT_Q, M_ALB_INIT, M_ALB_DATE, M_ALB_RATE,
+    M_MUSIC, M_AFFECTION
+};
+static int menu = M_NONE, menu_had_icon, menu_icon_glyph;
+
 static void update(uint32_t now) {
     now_ms = now;
     steps_update(now);
     if (state == S_STAFF) { staff_update(now); return; }
+    if (menu != M_NONE) return;
     if (state == S_PAUSE && ((int32_t)(now - pause_until) >= 0 || skipping())) { steps_finish(); state = S_TYPE; next_char = now; }
     if (state == S_SLEEP && ((int32_t)(now - sleep_until) >= 0 || skipping())) { steps_finish(); state = S_END; run_vm(now); }
+    if ((state == S_WAIT || state == S_PAGE) && skipping()) {
+        steps_finish();
+        icon_hide();
+        if (state == S_PAGE) { memset(textl, 0, sizeof textl); ts.x = ts.margin; ts.y = TEXT_Y; ts.wrapped = 0; }
+        state = S_TYPE; next_char = now;
+    }
     type_update(now);
-    icon_update(now);
+    if (state == S_WAIT || state == S_PAGE) icon_update(now);
 }
 
 /* ---------------- info bar ---------------- */
@@ -1973,7 +1987,8 @@ static void ending_save(void) {
 static void run_vm(uint32_t now);
 static int game_load_buf(const uint8_t *g, int from_prev) {   /* 0x40FD10 */
     qh = qt = 0; q_started = 0;
-    have_prev = 0; skip_mode = 0;
+    icon_hide(); menu_had_icon = 0;
+    have_prev = 0; skip_mode = 0; ctrl_skip = 0;
     audio_music_stop(); mus_cur = 0xFF; mus_state = 0; mus_queue = 0;
     audio_se_unload(); se_cur = 0xFF;
     weather = 0; weather_next = 0; filter = filter_next = 0;
@@ -2257,12 +2272,7 @@ static void alb_sort_exec(int mode, int dedup) {       /* 0x410BC0 */
 }
 
 /* ---------------- Menus ---------------- */
-enum {
-    M_NONE, M_RCLICK, M_SLOTS, M_TITLE, M_HIDE, M_TOP, M_CONFIRM, M_NOTE,
-    M_ALB_MAIN, M_ALB_VMENU, M_ALB_INFO, M_ALB_SORT, M_ALB_SORT_Q, M_ALB_INIT, M_ALB_DATE, M_ALB_RATE,
-    M_MUSIC, M_AFFECTION
-};
-static int menu = M_NONE, menu_cur, menu_n, menu_slots_save, menu_ret, quit_req;
+static int menu_cur, menu_n, menu_slots_save, menu_ret, quit_req;
 static uint32_t textl_save[W * H];
 static int menu_state_save;
 static int menu_rect[12][4];
@@ -2482,7 +2492,12 @@ static void menu_draw(void) {
 }
 
 static void menu_open(int m) {
-    if (menu == M_NONE) { memcpy(textl_save, textl, sizeof textl); menu_state_save = state; }
+    if (menu == M_NONE) {
+        menu_had_icon = icon_on; menu_icon_glyph = icon_glyph;
+        icon_hide();
+        memcpy(textl_save, textl, sizeof textl);
+        menu_state_save = state;
+    }
     menu = m; menu_cur = 0;
     if (m == M_RCLICK) { skip_mode = 0; menu_n = sys_cleared ? 10 : 8; }
     else if (m == M_SLOTS) menu_n = 5;
@@ -2497,6 +2512,8 @@ static void menu_open(int m) {
 static void menu_close(void) {
     menu = M_NONE;
     memcpy(textl, textl_save, sizeof textl);
+    if (menu_had_icon && (state == S_WAIT || state == S_PAGE)) icon_show(menu_icon_glyph, now_ms);
+    menu_had_icon = 0;
 }
 
 static void start_game(void);
@@ -2612,7 +2629,7 @@ static int menu_key(int act) {                         /* act: 1 A, 2 up/left, 3
         case 1: case 2: menu_slots_save = menu_cur == 2; menu_ret = M_RCLICK; menu = M_SLOTS; menu_n = 5; menu_cur = 0; menu_draw(); break;
         case 3: if (hist_cnt >= 2) { menu = M_NONE; memset(textl, 0, sizeof textl); backlog_open(); } break;
         case 4: names_from_rclick = 1; menu = M_NONE; memset(textl, 0, sizeof textl); names_start(); break;
-        case 5: font_cycle(); menu_close(); break;
+        case 5: font_cycle(); menu_draw(); break;
         case 6:
             if (alb_count >= 256) {
                 note_msg = 0x4292F0; note_x = 192; note_y = 160; note_alb_cnt = 0; note_ret = M_RCLICK;
@@ -3006,6 +3023,7 @@ static void opening_end(void) {                        /* the menu of 0x40DD40 *
 
 static void opening_start(void) {
     char name[16];
+    icon_hide(); menu_had_icon = 0;
     qh = qt = 0; q_started = 0; text_reset(); op_waiting = 0;
     for (int i = 0; i < 4; i++) {
         snprintf(name, sizeof name, "OP%02d.LF2", i);
@@ -3097,6 +3115,7 @@ static void title_setup(void) {                        /* 0x40DD80 when the open
 /* back to the title: black, background 0x11 with the logo fading in, then a click */
 static void title_return(void) {
     qh = qt = 0; q_started = 0; menu = M_NONE;
+    icon_hide(); menu_had_icon = 0;
     audio_se_unload(); se_cur = 0xFF;
     state = S_OPENING; op_waiting = 0; status[0] = 0;
     out_effect(0);
@@ -3488,9 +3507,10 @@ static void staff_finish(void) {
 static void staff_act(int a, int b) { (void)a; (void)b; }
 
 static void staff_start(int type) {                    /* 0x41E4F0 (type==0) / 0x41F160 (type!=0) */
+    icon_hide(); menu_had_icon = 0;
     staff_active = 1; staff_type = type; staff_phase = 0;
     staff_page = 0; staff_lyric = 0; staff_waiting_click = 0;
-    skip_mode = 0; can_skip = 0; have_prev = 0;
+    skip_mode = 0; ctrl_skip = 0; can_skip = 0; have_prev = 0;
     qh = qt = 0; q_started = 0;
     memset(textl, 0, sizeof textl);
     memset(staff_lyric_strip, 0, sizeof staff_lyric_strip);
@@ -3680,7 +3700,8 @@ static void title_open(void) {                         /* after the click: dim (
 
 static void start_scn(int scn_id) {
     weather = 0; qh = qt = 0; q_started = 0;
-    hist_cnt = 0; have_prev = 0; skip_mode = 0; can_skip = 0; prev_scn_id = -1;
+    icon_hide(); menu_had_icon = 0;
+    hist_cnt = 0; have_prev = 0; skip_mode = 0; ctrl_skip = 0; can_skip = 0; prev_scn_id = -1;
     vm.host = (VmHost){ NULL, h_load_script, cmd, h_trace };
     clear_slots(); pal_cur[0] = pal_cur[1] = pal_old[0] = pal_old[1] = -1;
     fill(clean, rgb(0, 0, 0)); fill(back, rgb(0, 0, 0)); fill(screen, rgb(0, 0, 0)); memset(textl, 0, sizeof textl);
@@ -4067,12 +4088,11 @@ int main(int argc, char **argv) {
             default: break;
             }
         }
-        /* hold Ctrl to fast-skip seen text (like original) */
+        /* hold Ctrl to fast-skip text (releases cleanly when key is released) */
         if (in_game && menu == M_NONE) {
             const uint8_t *ks = SDL_GetKeyboardState(NULL);
-            if (ks[SDL_SCANCODE_LCTRL] || ks[SDL_SCANCODE_RCTRL]) skip_mode = 1;
-            else if (skip_mode && !can_skip) skip_mode = 0;
-        }
+            ctrl_skip = (ks[SDL_SCANCODE_LCTRL] || ks[SDL_SCANCODE_RCTRL]) ? 1 : 0;
+        } else ctrl_skip = 0;
 #ifdef __SWITCH__
         if (!appletMainLoop()) running = 0;
 #endif
