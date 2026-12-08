@@ -56,7 +56,7 @@ static int slot_order;
 static Vm vm;
 static TextState ts;
 static Scn *msg_scn;                      /* script whose block 1 holds the messages */
-static int show_info = 1;
+static int show_info = 0;                         /* F1 / Y: script position */
 static char last_trace[96];
 
 /* ---------------- drawing helpers ---------------- */
@@ -2035,6 +2035,7 @@ static void opening_start(void) {
     int t = logo_start();
     (void)t;
     /* part 1: OP00..03 on background 49, timed to the music (0x425C00) */
+    enqueue(ST_SET, D_BLACK, 0, 0, 0);                 /* the logo left the palette black */
     enqueue(ST_ACT, ACT_BG, 0, 49, 0);
     enqueue(ST_ACT, ACT_OPDRAW, 0, 0, 0);
     enqueue(ST_ACT, ACT_WEATHER, 0, 4, 0);
@@ -2426,6 +2427,7 @@ int main(int argc, char **argv) {
     }
     /* test mode: toheart-nx DIR --opening OUTPREFIX MS...: frames of the logo/opening */
     if (argc > 4 && strcmp(argv[2], "--opening") == 0) {
+        vm.host = (VmHost){ NULL, h_load_script, cmd, h_trace };
         now_ms = 1000; opening_start();
         for (int i = 4; i < argc; i++) {
             if (strcmp(argv[i], "c") == 0) { if (state == S_OPENING) opening_click(); else menu_key(1); continue; }
@@ -2556,6 +2558,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < SDL_NumJoysticks(); i++) if (SDL_IsGameController(i)) SDL_GameControllerOpen(i);
 #endif
 
+    vm.host = (VmHost){ NULL, h_load_script, cmd, h_trace };
     opening_start();
 
     int running = 1;
