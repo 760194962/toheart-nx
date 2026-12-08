@@ -139,7 +139,7 @@ static void scroll_compose(void);
 static void title_setup(void);
 static void newgame_act(int a);
 static void new_game(void);
-static int op_waiting;
+static int op_waiting, op_skippable;
 static void scroll_prepare(void);
 static int name_step;
 static uint32_t punch_t0;
@@ -976,7 +976,7 @@ static void act_more(int act, int a, int b) {
     case ACT_OPT0: op_t0 = now_ms; break;
     case ACT_TITLE_BACK: title_logo(); break;
     case ACT_TITLE_SETUP: title_setup(); break;
-    case ACT_OPWAIT: op_waiting = 1; break;
+    case ACT_OPWAIT: op_waiting = 1; op_skippable = 0; break;
     case ACT_NEWGAME: newgame_act(a); break;
     case ACT_ALB: alb_act(a, b); break;
     case ACT_MUSIC_ROOM: music_act(a); break;
@@ -1654,6 +1654,7 @@ static void press_a(uint32_t now) {
     if (skip_mode) { skip_mode = 0; return; }
     switch (state) {
     case S_TYPE: if (!ts.noskip) ts.typing = 0; break;   /* 0x412299 */
+    case S_PAUSE: if (!ts.noskip && qh >= qt) { ts.typing = 0; state = S_TYPE; next_char = now; } break;
     case S_WAIT: case S_PAGE:
         icon_hide();
         if (state == S_PAGE) { memset(textl, 0, sizeof textl); ts.x = ts.margin; ts.y = TEXT_Y; ts.wrapped = 0; }
@@ -3024,7 +3025,7 @@ static void opening_end(void) {                        /* the menu of 0x40DD40 *
 static void opening_start(void) {
     char name[16];
     icon_hide(); menu_had_icon = 0;
-    qh = qt = 0; q_started = 0; text_reset(); op_waiting = 0;
+    qh = qt = 0; q_started = 0; text_reset(); op_waiting = 0; op_skippable = 1;
     for (int i = 0; i < 4; i++) {
         snprintf(name, sizeof name, "OP%02d.LF2", i);
         lf2_free(&op_img[i]);
@@ -3117,7 +3118,7 @@ static void title_return(void) {
     qh = qt = 0; q_started = 0; menu = M_NONE;
     icon_hide(); menu_had_icon = 0;
     audio_se_unload(); se_cur = 0xFF;
-    state = S_OPENING; op_waiting = 0; status[0] = 0;
+    state = S_OPENING; op_waiting = 0; op_skippable = 0; status[0] = 0;
     out_effect(0);
     enqueue(ST_ACT, ACT_TITLE_SETUP, 0, 0, 0);
     in_effect(0);
@@ -3343,7 +3344,7 @@ static void names_finish(int store) {
         return;
     }
     memset(textl, 0, sizeof textl);
-    state = S_OPENING; op_waiting = 0;                 /* the rest of 0x406490: out, then the script */
+    state = S_END; op_waiting = 0; op_skippable = 0;   /* the rest of 0x406490: out, then the script */
     qh = qt = 0; q_started = 0;
     out_effect(0);
     enqueue(ST_ACT, ACT_WEATHER, 0, 0, 0);
@@ -3671,7 +3672,7 @@ static void staff_update(uint32_t now) {
 static void new_game(void) {
     names_from_rclick = 0;
     qh = qt = 0; q_started = 0; menu = M_NONE; memset(textl, 0, sizeof textl);
-    state = S_OPENING; op_waiting = 0;
+    state = S_END; op_waiting = 0; op_skippable = 0;
     out_effect(0);
     enqueue(ST_ACT, ACT_WEATHER, 0, 0, 0);
     enqueue(ST_ACT, ACT_NEWGAME, 0, 0, 0);
@@ -3688,7 +3689,7 @@ static void newgame_act(int a) {
 
 static void opening_click(void) {
     if (op_waiting) title_open();
-    else { mus_do(MUS_FADE_STOP, 0, 0); mus_cur = 0xFF; mus_state = 0; title_return(); }
+    else if (op_skippable) { op_skippable = 0; mus_do(MUS_FADE_STOP, 0, 0); mus_cur = 0xFF; mus_state = 0; title_return(); }
 }
 
 static void title_open(void) {                         /* after the click: dim (0x40F6C0-like) and the menu */
