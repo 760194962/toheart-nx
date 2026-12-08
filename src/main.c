@@ -23,6 +23,10 @@
 #include <switch.h>
 #define DATA_DIR "sdmc:/switch/toheart"
 #else
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 #define DATA_DIR "."
 #endif
 
@@ -79,10 +83,14 @@ static void glyph_to(uint32_t *dst, int g, int x, int y, uint32_t color) {
 }
 
 /* text colours 0xE4-0xEB (0x403430; 0xE6 is set twice, 127 then 159) */
-static const uint32_t TEXT_PAL[8] = {
+static const uint32_t TEXT_PAL_DEF[8] = {
     0xFF000000, 0xFFFFFFFF, 0xFF9F9F9F, 0xFF3F3F3F, 0xFFFF0000, 0xFF007FFF, 0xFF00FF00, 0xFFFFFF00,
 };
-static uint32_t pal_text(int idx) { return idx >= 0xE4 && idx <= 0xEB ? TEXT_PAL[idx - 0xE4] : 0xFFFFFFFF; }
+static uint32_t text_pal[8] = {
+    0xFF000000, 0xFFFFFFFF, 0xFF9F9F9F, 0xFF3F3F3F, 0xFFFF0000, 0xFF007FFF, 0xFF00FF00, 0xFFFFFF00,
+};
+static void pal_text_reset(void) { memcpy(text_pal, TEXT_PAL_DEF, sizeof text_pal); }
+static uint32_t pal_text(int idx) { return idx >= 0xE4 && idx <= 0xEB ? text_pal[idx - 0xE4] : 0xFFFFFFFF; }
 /* 0x414540: per pixel the shadow at (+2,+2), then the pixel, rows top to bottom --
  * the same as all shadows first */
 static void glyph_cb(void *ctx, int g, int x, int y, int colour, int shadow) {
@@ -99,10 +107,11 @@ static uint16_t names[30] = {
     0x0AB, 0x0BB, 0x0B5, 0x097, 0xFFFF, 0xFFFF,
 };
 
+static int staff_active;
 static int chan(int state, int c, int is_text) {
     switch (state) {
     case D_BLACK: return 0;
-    case D_WHITE: return 255;
+    case D_WHITE: return (is_text && staff_active) ? c : 255;
     case D_DIM:   return is_text ? c : c * 10 / 15;   /* 0x40F230, level N*10/15 */
     default:      return c;
     }
@@ -265,8 +274,27 @@ static void clear_slots(void) { for (int s = 0; s < 6; s++) slots[s].id = -1; sl
 
 /* ---------------- VM host callbacks ---------------- */
 
+static int pal_cur[2] = {-1, -1}, pal_old[2] = {-1, -1};
+static int in_game;                                    /* 1 while running scenario (g_43be84 == 4) */
+static const uint8_t *exe_ptr(uint32_t va);
+static void blood_slash_draw(uint32_t *dst);
+static void claw_frame(int k);
+static void blood_drip_step(int k);
+static void title2_load(void);
+static void hist_add(int scn_id, int msg_id);
+static uint8_t gs_flags[512];                          /* 0x1FE..0x3FD in save (0x434E3E) */
+static int can_skip, skip_mode, auto_skip;             /* 0x43BDFC, 0x43BE70, 0x43C264 */
+static int prev_scn_id = -1;
+
 static int h_load_script(void *ctx, int id, Scn *out) {
     (void)ctx;
+    if (in_game) {                                     /* 0x402C70: seen check + mark old script seen */
+        int seen = (id >= 0 && id < 4096 && (gs_flags[id >> 3] & (1 << (id & 7)))) || (id >= 32 && id < 128);
+        if (!seen) { can_skip = 0; skip_mode = 0; }
+        else can_skip = 1;
+        if (prev_scn_id >= 0 && prev_scn_id < 4096) gs_flags[prev_scn_id >> 3] |= (uint8_t)(1 << (prev_scn_id & 7));
+        prev_scn_id = id;
+    }
     char name[16];
     snprintf(name, sizeof name, "%04X.SCN", id);
     size_t len;
@@ -280,14 +308,15 @@ static int h_load_script(void *ctx, int id, Scn *out) {
 static int shown_bg = 0xFF, shown_v = 0xFF, shown_h = 0xFF;   /* 0x434D4A / 4C / 4D, 0xFF after an out effect */
 static void h_bg(int n) {                             /* 0x405930 */
     clear_slots();
-    shown_bg = n;
+    pal_cur[0] = pal_cur[1] = -1;
+    shown_bg = n; shown_v = shown_h = 0xFF;
     filter = filter_next; filter_next = 0;
     switch (n) {
     case 0x00: fill(clean, rgb(0, 0, 0)); break;
     case 0xFE: fill(clean, rgb(255, 255, 255)); break;
     case 0xFD: fill(clean, rgb(255, 0, 0)); break;
     case 0xFB: fill(clean, rgb(255, 0x78, 0)); break;
-    case 0xFC: fill(clean, rgb(0, 0, 0)); break;     /* 0x4086A0: not analysed */
+    case 0xFC: fill(clean, rgb(0, 0, 0)); blood_slash_draw(clean); break;   /* 0x4086A0(0) */
     default: {
         int num = n % 50, t = n / 50, day = vm.var[0xAB];
         static const char LETTER[] = "DENXZ";
@@ -327,27 +356,48 @@ static void h_fill(int c) {                             /* 0x405DD0, shown at on
     memcpy(screen, back, sizeof screen);
 }
 
+static void alb_load(void);
+static int  alb_add(int check_date);
+static void alb_save(void);
+static void alb_open(void);
+static void alb_act(int a, int b);
+static void music_open(void);
+static void music_act(int a);
+static void staff_act(int a, int b);
 static void h_cg(int kind, int n) {
     filter = filter_next; filter_next = 0;
-    if (kind == 'V') shown_v = n; else shown_h = n;
-    char name[16];
-    snprintf(name, sizeof name, "%c%02X.LF2", kind, n);
+    shown_bg = 0xFF;
+    if (kind == 'V') { shown_h = 0xFF; shown_v = n; } else { shown_v = 0xFF; shown_h = n; }
     clear_slots();
+    pal_cur[0] = pal_cur[1] = -1;
     fill(clean, rgb(0, 0, 0));
     if (n == 0) { compose(); return; }        /* 0 = black screen */
+    int file_n = n;
+    if (kind == 'V') {
+        if (n >= 128 && n <= 134) file_n = 128;        /* V80..V86: V80.LF2 + palette swap (0x410090) */
+        else if (in_game && (n == 0x11 || n == 0x12)) file_n = (vm.var[1] & 1) ? 0x12 : 0x11;
+    }
+    char name[16];
+    snprintf(name, sizeof name, "%c%02X.LF2", kind, file_n);
     LF2Image img;
     if (load_lf2(name, &img) == 0) {
+        if (kind == 'V' && n >= 128 && n <= 134) {
+            const uint8_t *p = exe_ptr(0x426D28 + 21 * n);
+            if (p) for (int i = 0; i < 7 && 210 + i < img.npal; i++) {
+                img.pal[210 + i][0] = p[i * 3 + 2]; img.pal[210 + i][1] = p[i * 3 + 1]; img.pal[210 + i][2] = p[i * 3 + 0];
+            }
+        }
         blit(clean, &img, img.x, img.y, (const uint8_t (*)[3])img.pal);
         lf2_free(&img);
     } else snprintf(last_trace, sizeof last_trace, "missing %s", name);
     compose();
+    if (in_game) { alb_add(0); alb_save(); }
 }
 
 /* The 8-bit original has room for two character palettes (indices 124-171 and
  * 172-219): pal_cur[0/1] = character (id & 0xFF00) using each (0x43BE28 / 0x43BE2C),
  * pal_old[] = the same before the current change (0x43B638 / 0x43B63C, set by
  * 0x4218C0). A third character cannot be loaded and is not drawn (0x421560). */
-static int pal_cur[2] = {-1, -1}, pal_old[2] = {-1, -1};
 static void pal_mark(int keep) {                       /* 0x4218C0 */
     if (keep) { pal_old[0] = pal_cur[0]; pal_old[1] = pal_cur[1]; }
     else pal_old[0] = pal_old[1] = -1;
@@ -379,7 +429,7 @@ static void h_trace(void *ctx, const char *m) { (void)ctx; snprintf(last_trace, 
 
 enum { ST_ANIM, ST_WAIT, ST_SCENE, ST_TRANS, ST_SET, ST_CLEAR, ST_MUSIC, ST_ACT, ST_ZOOM, ST_UNTIL };
 static uint32_t op_t0;                                 /* opening: 0x43DCA4, the clock 0x407380 waits on */
-enum { ACT_SHOWBACK, ACT_ERASE, ACT_CHR, ACT_PALMARK, ACT_SHAKE, ACT_SE_LOAD, ACT_FRAME, ACT_SE_PLAY, ACT_SE_STOP, ACT_CLOCK, ACT_BLANK, ACT_PUNCH, ACT_LOGO, ACT_OPDRAW, ACT_SCROLL, ACT_TITLE_SHOW, ACT_OPENING_END, ACT_MUSIC, ACT_WEATHER, ACT_BG, ACT_OPT0, ACT_TITLE_BACK, ACT_TITLE_SETUP, ACT_OPWAIT, ACT_NEWGAME };
+enum { ACT_SHOWBACK, ACT_ERASE, ACT_CHR, ACT_PALMARK, ACT_SHAKE, ACT_SE_LOAD, ACT_FRAME, ACT_SE_PLAY, ACT_SE_STOP, ACT_CLOCK, ACT_BLANK, ACT_PUNCH, ACT_LOGO, ACT_OPDRAW, ACT_SCROLL, ACT_TITLE_SHOW, ACT_OPENING_END, ACT_MUSIC, ACT_WEATHER, ACT_BG, ACT_OPT0, ACT_TITLE_BACK, ACT_TITLE_SETUP, ACT_OPWAIT, ACT_NEWGAME, ACT_ALB, ACT_MUSIC_ROOM, ACT_STAFF, ACT_CLAW, ACT_BLOOD_DRIP, ACT_BLOOD_SLASH, ACT_TITLE2 };
 static void act_more(int act, int a, int b);
 static void logo_frame(int kind, int k);
 static void op_draw(int n);
@@ -524,9 +574,11 @@ static void tr_apply(int kind, int k, const uint32_t *src) {
     }
 }
 
+static int skipping(void) { return in_game && (skip_mode || (auto_skip && can_skip)); }
 /* in effect n -> queue; returns ms */
 static int enqueue(int kind, int to, int dur, int op, int n);
 static int in_effect(int n) {
+    if (skipping()) n = 11;                            /* 0x41A180: skip -> instant */
     switch (n) {
     case 0: case 19: case 20: case 21:                   /* 0x41A370: black, show, fade from black */
         enqueue(ST_SET, D_BLACK, 0, 0, 0);
@@ -553,6 +605,7 @@ static int in_effect(int n) {
 
 /* out effect n: the screen goes to black, then both buffers are cleared */
 static int out_effect(int n) {
+    if (skipping()) n = 11;
     int ms = 0;
     switch (n) {
     /* switch at 0x408F2A, table 0x409088 */
@@ -713,6 +766,7 @@ static void steps_finish(void) {                       /* jump to the end of eve
  * character palettes when a palette changed hands; with true colour each sprite
  * keeps its own colours, so only the dither is done. */
 static int chr_fade(int b) {
+    if (skipping()) return enqueue(ST_TRANS, b, 0, TR_INSTANT_R, 0);
     return enqueue(ST_TRANS, b, tr_duration(TR_DITHER4), TR_DITHER4, 0);
 }
 
@@ -924,6 +978,13 @@ static void act_more(int act, int a, int b) {
     case ACT_TITLE_SETUP: title_setup(); break;
     case ACT_OPWAIT: op_waiting = 1; break;
     case ACT_NEWGAME: newgame_act(a); break;
+    case ACT_ALB: alb_act(a, b); break;
+    case ACT_MUSIC_ROOM: music_act(a); break;
+    case ACT_STAFF: staff_act(a, b); break;
+    case ACT_CLAW: claw_frame(a); break;
+    case ACT_BLOOD_DRIP: blood_drip_step(a); break;
+    case ACT_BLOOD_SLASH: blood_slash_draw(clean); compose(); memcpy(screen, back, sizeof screen); shown_bg = 252; shown_v = shown_h = 0xFF; break;
+    case ACT_TITLE2: title2_load(); break;
     case ACT_BLANK:                                    /* 0x403C40 / 0x403CB0 and pal_restore */
         fill(screen, rgb(0, 0, 0)); fill(back, rgb(0, 0, 0)); memset(textl, 0, sizeof textl);
         break;
@@ -1168,10 +1229,112 @@ static void punch_rect(int *x, int *y, int *w, int *h) {   /* source rectangle, 
     *y = H - *y - *h;                                  /* to top-down */
 }
 
+static void gs_save_prev_choice(void);
+static int  game_load_prev(void);
+static void ending_save(void);
+static void staff_start(int type);
+static void claw_frame(int k);
+static void blood_drip_step(int k);
+static void title2_load(void);
+
+/* 0x408550 / 0x4086A0: diagonal blood splatter (3 1-bpp masks in LVNS3.EXE) */
+static void blood_splat(uint32_t *dst, int cx, int cy, int idx) {
+    static const int BW[3] = {152, 128, 128}, BH[3] = {96, 104, 112};
+    static const uint32_t VA[3] = {0x426008, 0x426728, 0x426CD8};
+    if (idx < 0 || idx > 2) return;
+    const uint8_t *m = exe_ptr(VA[idx]);
+    if (!m) return;
+    int w = BW[idx], h = BH[idx], stride = w / 8;
+    int x0 = cx - w / 2, y0 = cy - h / 2;              /* bottom-up y0 in original */
+    for (int row = 0; row < h; row++) {
+        int y = H - 1 - (y0 + row);
+        if (y < 0 || y >= H) continue;
+        for (int b = 0; b < stride; b++) {
+            uint8_t byte = m[row * stride + b];
+            for (int bit = 0; bit < 8; bit++) {
+                int x = x0 + b * 8 + bit;
+                if (x >= 0 && x < W && (byte & (0x80 >> bit))) dst[y * W + x] = rgb(255, 0, 0);
+            }
+        }
+    }
+}
+static void blood_slash_draw(uint32_t *dst) {
+    int v8 = 100, v4 = 64000;
+    for (int v9 = 480; v9 >= 0; v9 -= 48) {
+        int j = v8 / 25 + 1;
+        while (j-- > 0) {
+            int r0 = wrnd(), r1 = wrnd(), r2 = wrnd();
+            double a1 = (r1 * 360 / 256) * 3.14159265358979 / 180.0;
+            double a2 = (r2 * 360 / 256) * 3.14159265358979 / 180.0;
+            int sx = (int)(v8 * sin(a2) * 128 / 100) + v4 / 100;
+            int sy = (int)(v8 * cos(a1) * 128 / 100) + v9;
+            blood_splat(dst, sx, sy, r0 * 3 / 256);
+        }
+        v4 -= 0x1900; v8 -= 10;
+    }
+}
+static void claw_frame(int k) {                        /* 0x408920: CLAW01W..04W.LFG */
+    char name[16]; snprintf(name, sizeof name, "CLAW%02dW.LFG", k);
+    size_t len; uint8_t *d = pak_read_name(&dat, name, &len);
+    const uint8_t *tbl = exe_ptr(0x428EF8);
+    LF2Image img;
+    if (d && tbl && lfg_decode(d, len, tbl, &img) == 0) {
+        blit(screen, &img, img.x, img.y, (const uint8_t (*)[3])img.pal);
+        lf2_free(&img);
+    }
+    free(d);
+}
+static int drip_y[17], drip_v[17];
+static void blood_drip_step(int k) {                   /* 0x40B230: red blood dripping down */
+    if (k == 0) {
+        for (int i = 0; i < 17; i++) { drip_y[i] = 0; drip_v[i] = 1; }
+        return;
+    }
+    for (int m = 0; m < 4; m++) drip_v[wrnd() * 17 / 256]++;
+    int pts[33];
+    for (int i = 0; i < 17; i++) { drip_y[i] += drip_v[i]; pts[i * 2] = drip_y[i]; }
+    for (int i = 0; i < 16; i++) pts[i * 2 + 1] = (drip_y[i] + drip_y[i + 1]) / 2;
+    for (int s = 0; s < 32; s++) {
+        for (int dx = 0; dx < 20; dx++) {
+            int y = pts[s] + (pts[s + 1] - pts[s]) * dx / 20;
+            if (y > H) y = H;
+            for (int yy = 0; yy < y; yy++) screen[yy * W + s * 20 + dx] = rgb(255, 0, 0);
+        }
+    }
+}
+static void title2_load(void) {                        /* 0x402BA0: title2.lf2 on off-white */
+    clear_slots(); fill(clean, rgb(255, 254, 253));
+    LF2Image img;
+    if (load_lf2("title2.lf2", &img) == 0) {
+        img.trans = 0;
+        blit(clean, &img, img.x, img.y, (const uint8_t (*)[3])img.pal);
+        lf2_free(&img);
+    }
+    compose(); memcpy(screen, back, sizeof screen);
+}
+
 /* one media/screen opcode, from the bytecode or from a message */
 static int cmd(void *ctx, int op, const uint8_t *a) {
     (void)ctx;
+    int sk = skipping();
     switch (op) {
+    case 0x21:                                         /* subcommands 1, 2 (wavy msg), 3 (title2.lf2) */
+        if (a[0] == 3) {
+            int ms = 0;
+            ms += enqueue(ST_ANIM, D_WHITE, sk ? 0 : 800, 0, 0);
+            enqueue(ST_ACT, ACT_TITLE2, 0, 0, 0);
+            ms += enqueue(ST_WAIT, 0, sk ? 0 : 1000, 0, 0);
+            enqueue(ST_ACT, ACT_WEATHER, 0, 4, 0);
+            ms += enqueue(ST_ANIM, D_NORMAL, sk ? 0 : 1600, 0, 0);
+            ms += enqueue(ST_WAIT, 0, sk ? 0 : 3000, 0, 0);
+            ms += enqueue(ST_ANIM, D_WHITE, sk ? 0 : 1600, 0, 0);
+            enqueue(ST_ACT, ACT_WEATHER, 0, 0, 0);
+            return ms;
+        }
+        return 0;
+    case 0x26: gs_save_prev_choice(); return 0;        /* 0x40FCE0 */
+    case 0x27: return game_load_prev() == 0 ? 1100 : 0; /* 0x40FD10(1) */
+    case 0x31: case 0xF4: can_skip = 1; return 0;      /* g_43bdfc = 1 */
     case 0x3C: h_bg(a[0]); return 0;
     case 0x3D: h_bg_erase(a[0]); return 0;
     case 0x3F: h_fill(a[0]); return 0;
@@ -1190,14 +1353,17 @@ static int cmd(void *ctx, int op, const uint8_t *a) {
     case 0x40: return out_effect(a[0]);                /* 0x408EE0 */
     case 0x61: vm.var[a[0]] = a[1]; return 0;         /* in messages */
     case 0x62: vm.var[a[0]] += a[1]; return 0;
-    case 0x70: case 0x76: disp = disp_from = D_NORMAL; anim_dur = 0; return 0;   /* 0x40FB30 */
-    case 0x71: disp = disp_from = D_BLACK; anim_dur = 0; return 0;               /* 0x40FB80 */
-    case 0x72: case 0x7C: if (disp == D_BLACK) return 0; return enqueue(ST_ANIM, D_BLACK, FADE_MS(a[0]), 0, 0);
-    case 0x73: case 0x7B: if (disp == D_NORMAL) return 0; return enqueue(ST_ANIM, D_NORMAL, FADE_MS(a[0]), 0, 0);
-    case 0x77: if (disp == D_WHITE) return 0; return enqueue(ST_ANIM, D_WHITE, FADE_MS(a[0]), 0, 0);
-    case 0x78: if (disp == D_NORMAL) return 0; return enqueue(ST_ANIM, D_NORMAL, FADE_MS(a[0]), 0, 0);
-    case 0x79: if (disp != D_DIM) return 0; return enqueue(ST_ANIM, D_NORMAL, 300, 0, 0);          /* 0x40EFA0 */
-    case 0x7A: if (disp != D_NORMAL && disp != D_WHITE) return 0; return enqueue(ST_ANIM, D_DIM, 300, 0, 0); /* 0x40ED00 */
+    case 0x70: disp = disp_from = D_NORMAL; anim_dur = 0; return 0;               /* 0x40FB30 */
+    case 0x76: disp = disp_from = D_WHITE; anim_dur = 0; return 0;                /* white */
+    case 0x71: disp = disp_from = D_BLACK; anim_dur = 0; return 0;                /* 0x40FB80 */
+    case 0x72: if (disp == D_BLACK) return 0; return enqueue(ST_ANIM, D_BLACK, sk ? 0 : FADE_MS(a[0]), 0, 0);
+    case 0x7C: if (disp == D_BLACK) return 0; return enqueue(ST_ANIM, D_BLACK, sk ? 0 : FADE_MS(a[0]), 0, 0);
+    case 0x73: if (disp == D_NORMAL) return 0; return enqueue(ST_ANIM, D_NORMAL, sk ? 0 : FADE_MS(a[0]), 0, 0);
+    case 0x7B: if (disp == D_DIM) return 0; return enqueue(ST_ANIM, D_DIM, sk ? 0 : FADE_MS(a[0]), 0, 0);
+    case 0x77: if (disp == D_WHITE) return 0; return enqueue(ST_ANIM, D_WHITE, sk ? 0 : FADE_MS(a[0]), 0, 0);
+    case 0x78: if (disp == D_NORMAL) return 0; return enqueue(ST_ANIM, D_NORMAL, sk ? 0 : FADE_MS(a[0]), 0, 0);
+    case 0x79: if (disp != D_DIM) return 0; return enqueue(ST_ANIM, D_NORMAL, sk ? 0 : 300, 0, 0);          /* 0x40EFA0 */
+    case 0x7A: if (disp != D_NORMAL && disp != D_WHITE) return 0; return enqueue(ST_ANIM, D_DIM, sk ? 0 : 300, 0, 0); /* 0x40ED00 */
     /* CD music (0x401230 and friends); current track = 0x434D42 */
     case 0x80: case 0x88: return mus_play(a[0], op == 0x80);
     case 0x81: mus_state = 2; audio_music_set_loop(0); return 0;     /* 0x401510 */
@@ -1224,37 +1390,86 @@ static int cmd(void *ctx, int op, const uint8_t *a) {
         if (a[0] == mus_cur) { mus_queue = 0; if (mus_state == 2) { mus_state = 1; audio_music_set_loop(1); } }
         else mus_queue = a[0];
         return 0;
+    case 0x90: {                                       /* set bit in 512-byte flags (0x434E3E) */
+        int idx = a[0] << 8 | a[1];
+        if (idx >= 0 && idx < 4096) gs_flags[idx >> 3] |= (uint8_t)(1 << (idx & 7));
+        return 0;
+    }
+    case 0x94: ending_save(); return 0;                /* ending save + LVNS3_99.SAV merge */
+    case 0x95: staff_start(a[0]); return 1;            /* staff roll (0 = 41E4F0, else = 41F160) */
+    case 0x96: {                                       /* 80-bit CG counter at var[0x82..0x8B] -> var[0x9B] */
+        int before = 0, after = 0;
+        for (int i = 0; i < 80; i++) if (vm.var[0x82 + (i >> 3)] & (1 << (i & 7))) before++;
+        if (a[0] < 80) vm.var[0x82 + (a[0] >> 3)] |= (uint8_t)(1 << (a[0] & 7));
+        for (int i = 0; i < 80; i++) if (vm.var[0x82 + (i >> 3)] & (1 << (i & 7))) after++;
+        vm.var[0x9B] = (before == 16 && after == 17) ? 1 : 0;
+        return 0;
+    }
+    case 0x97: {                                       /* 0x408920: CLAW01W..04W.LFG + SE 18 */
+        int ms = 0;
+        enqueue(ST_ACT, ACT_SHOWBACK, 0, 0, 0);
+        ms += enqueue(ST_ANIM, D_BLACK, sk ? 0 : 2400, 0, 0);
+        enqueue(ST_ACT, ACT_BLANK, 0, 0, 0);
+        enqueue(ST_SET, D_NORMAL, 0, 0, 0);
+        if (se_enabled) { se_load(18); audio_se_play(1, 0); }
+        for (int k = 1; k <= 4; k++) ms += enqueue(ST_ACT, ACT_CLAW, sk ? 0 : 32, k, 0);
+        ms += enqueue(ST_ANIM, D_BLACK, sk ? 0 : 800, 0, 0);
+        enqueue(ST_ACT, ACT_SE_STOP, 0, 0, 0);
+        enqueue(ST_ACT, ACT_BG, 0, 0, 0);
+        enqueue(ST_SET, D_NORMAL, 0, 0, 0);
+        return ms;
+    }
+    case 0x98: {                                       /* 0x40B230(1): blood dripping down screen */
+        int ms = 0;
+        enqueue(ST_SET, D_NORMAL, 0, 0, 0);
+        enqueue(ST_ACT, ACT_BLOOD_DRIP, 0, 0, 0);
+        for (int k = 1; k <= 45; k++) ms += enqueue(ST_ACT, ACT_BLOOD_DRIP, sk ? 0 : 32, k, 0);
+        enqueue(ST_ACT, ACT_BG, 0, 0xFD, 0);
+        enqueue(ST_ACT, ACT_SHOWBACK, 0, 0, 0);
+        return ms;
+    }
+    case 0x99: {                                       /* 0x4086A0(1): blood splatter across screen */
+        int ms = 0;
+        enqueue(ST_ACT, ACT_SHOWBACK, 0, 0, 0);
+        ms += enqueue(ST_ANIM, D_BLACK, sk ? 0 : 800, 0, 0);
+        enqueue(ST_ACT, ACT_BLANK, 0, 0, 0);
+        enqueue(ST_SET, D_NORMAL, 0, 0, 0);
+        enqueue(ST_ACT, ACT_BLOOD_SLASH, 0, 0, 0);
+        ms += enqueue(ST_WAIT, 0, sk ? 0 : 300, 0, 0);
+        ms += enqueue(ST_ANIM, D_DIM, sk ? 0 : 300, 0, 0);
+        return ms;
+    }
     /* sound effect buffer (0x401A20 ...) */
     case 0xA0: se_load(a[0]); return 0;
     case 0xA1: audio_se_unload(); se_cur = 0xFF; return 0;
-    case 0xBC: case 0x92: return quake(a[0]);         /* 0x408280 */
+    case 0xBC: case 0x92: return sk ? 0 : quake(a[0]);         /* 0x408280 */
     case 0x32: case 0xF5: return date_set(a[0]);
     case 0xCF: case 0x4A: weather_set(a[0]); return 0;   /* 0x415F70 */
     case 0xF7: case 0x4B: weather_next = a[0]; return 0;
     case 0x46: filter = a[0]; compose(); apply_filter(screen, a[0]); return 0;   /* filter, shown at once */
     case 0x47: filter_next = a[0]; return 0;
     case 0x48: filter = a[0]; compose(); return 0;
-    case 0xF8: case 0x9A: return punch(a[0]);
+    case 0xF8: case 0x9A: return sk ? 0 : punch(a[0]);
     case 0x33: case 0xF6: return time_set(a[0]);
     case 0xA2: audio_se_play(a[0], 0); return 0;                 /* loops (0 = endless) */
     case 0xA7: audio_se_play(a[0], a[1] * 20); return 0;         /* with a fade-in */
-    case 0xA3: { int ms = audio_se_remaining_ms(); return ms > 2000 ? 2000 : ms > 0 ? ms : 0; }
-    case 0xA6: case 0xA8: audio_se_fadeout(1000); return 1000;
+    case 0xA3: { int ms = audio_se_remaining_ms(); return sk ? 0 : ms > 2000 ? 2000 : ms > 0 ? ms : 0; }
+    case 0xA6: case 0xA8: audio_se_fadeout(1000); return sk ? 0 : 1000;
     case 0xBD: case 0xBE: case 0xBF: case 0xC0: {      /* scene change with transitions (0x412C42) */
         int n = a[0], out = a[1], in = a[2], ms = 0;
         /* nothing if it is already shown (0x434D4A / 4C / 4D; BE always runs) */
         if ((op == 0xBD && n == shown_bg) || (op == 0xBF && n == shown_v) || (op == 0xC0 && n == shown_h)) return 0;
         enqueue(ST_ACT, ACT_SHOWBACK, 0, 0, 0);
         if (out != 0 && out != 0x0B) {                 /* pal_undim, then 200 ms either way */
-            if (disp == D_DIM) ms += enqueue(ST_ANIM, D_NORMAL, 300, 0, 0);
-            ms += enqueue(ST_WAIT, 0, 200, 0, 0);
+            if (disp == D_DIM) ms += enqueue(ST_ANIM, D_NORMAL, sk ? 0 : 300, 0, 0);
+            ms += enqueue(ST_WAIT, 0, sk ? 0 : 200, 0, 0);
         }
         if (out != 0xFF) ms += out_effect(out);
         ms += enqueue(ST_SCENE, 0, 0, op, n);
         { int act, mn, w = mus_scene(&act, &mn); if (act != MUS_NONE) ms += enqueue(ST_MUSIC, act, w, 0, mn); }
         if (in != 0xFF) ms += in_effect(in);
-        if (n != 0) ms += enqueue(ST_WAIT, 0, 1000, 0, 0);
-        ms += enqueue(ST_ANIM, D_DIM, 300, 0, 0);
+        if (n != 0) ms += enqueue(ST_WAIT, 0, sk ? 0 : 1000, 0, 0);
+        ms += enqueue(ST_ANIM, D_DIM, sk ? 0 : 300, 0, 0);
         return ms;
     }
     case 0xC1: case 0xC2: case 0xC3: return msg_chr(op, a);
@@ -1263,16 +1478,16 @@ static int cmd(void *ctx, int op, const uint8_t *a) {
         int out = a[4], in = a[5], ms = 0;
         enqueue(ST_ACT, ACT_SHOWBACK, 0, 0, 0);
         if (out != 0 && out != 0x0B) {
-            if (disp == D_DIM) ms += enqueue(ST_ANIM, D_NORMAL, 300, 0, 0);
-            ms += enqueue(ST_WAIT, 0, 200, 0, 0);
+            if (disp == D_DIM) ms += enqueue(ST_ANIM, D_NORMAL, sk ? 0 : 300, 0, 0);
+            ms += enqueue(ST_WAIT, 0, sk ? 0 : 200, 0, 0);
         }
         if (out != 0xFF) ms += out_effect(out);
         ms += enqueue(ST_SCENE, 0, 0, 0xBD, a[3]);
         enqueue(ST_ACT, ACT_CHR, 0, a[0], a[1] << 8 | a[2]);
         { int act, mn, w = mus_scene(&act, &mn); if (act != MUS_NONE) ms += enqueue(ST_MUSIC, act, w, 0, mn); }
         if (in != 0xFF) ms += in_effect(in);
-        ms += enqueue(ST_WAIT, 0, 1000, 0, 0);
-        ms += enqueue(ST_ANIM, D_DIM, 300, 0, 0);
+        ms += enqueue(ST_WAIT, 0, sk ? 0 : 1000, 0, 0);
+        ms += enqueue(ST_ANIM, D_DIM, sk ? 0 : 300, 0, 0);
         return ms;
     }
     default: return 0;
@@ -1293,8 +1508,11 @@ static uint32_t next_after(uint32_t start, int ms) {   /* GetTickCount pacing, s
     return (uint32_t)((t * TICK_US + 999) / 1000);
 }
 
-enum { S_TYPE, S_WAIT, S_PAGE, S_CHOICE, S_SLEEP, S_END, S_PAUSE };
+enum { S_TYPE, S_WAIT, S_PAGE, S_CHOICE, S_SLEEP, S_END, S_PAUSE, S_ALB_VIEW, S_BACKLOG, S_STAFF };
 static int state = S_END;
+static void staff_update(uint32_t now);
+static void gs_choice_before(void);
+static void gs_choice_after(void);
 static uint32_t next_char, next_icon, sleep_until, pause_until;
 static int icon_on, icon_tick, icon_x, icon_y, icon_glyph;
 static uint32_t icon_save[26 * 26];
@@ -1340,10 +1558,19 @@ static int msg_ok(int m) { return msg_scn && msg_scn->nblocks >= 2 && m >= 0 && 
 static void gs_snapshot(void);
 static void begin_message(int m, uint32_t now) {
     msg_scn = &vm.scn;
+    hist_add(vm.scn_id, m);                            /* 0x40E620 */
     gs_snapshot();                                     /* 0x40FCB0: what a save holds */
     icon_hide();
     text_reset();
-    if (disp == D_NORMAL && !anim_dur) disp = disp_from = D_DIM;   /* 0x4025C0 dims at once */
+    if (!anim_dur) {                                   /* 0x40CA90: pal_dim / 0x40EB40(1) */
+        if (disp == D_NORMAL) {
+            if (skipping()) disp = disp_from = D_DIM;
+            else { disp_from = D_NORMAL; disp = D_DIM; anim_start = now; anim_dur = 300; }
+        } else if (disp == D_BLACK) {
+            if (skipping()) disp = disp_from = D_DIM;
+            else { disp_from = D_BLACK; disp = D_DIM; anim_start = now; anim_dur = 800; }
+        }
+    }
     if (!msg_ok(m)) { state = S_END; snprintf(status, sizeof status, "missing message %d", m); return; }
     text_begin(&ts, msg_scn->block[1].entry[m], msg_scn->block[1].entry_len[m]);
     state = S_TYPE; next_char = now;
@@ -1376,15 +1603,24 @@ static void after_text(uint32_t now) {               /* message finished */
 
 static void type_update(uint32_t now) {
     while (state == S_TYPE) {
-        int slow = ts.typing && ts.speed > 0;            /* wait_ticks(v2) after each character */
+        int sk = skipping();
+        int slow = !sk && ts.typing && ts.speed > 0;      /* wait_ticks(v2) after each character */
         if (slow && (int32_t)(now - next_char) < 0) break;
         int r = text_run(&ts, slow);
         if (r == TEXT_CHAR) { next_char = next_after(next_char, ts.speed * CHAR_MS); if ((int32_t)(now - next_char) > 100) next_char = now; continue; }
-        if (r == TEXT_PAUSE) { state = S_PAUSE; pause_until = now + ts.pause_ms; break; }
-        if (r == TEXT_WAIT) { state = S_WAIT; icon_show(0xFA - 1, now); }
-        else if (r == TEXT_PAGE) { state = S_PAGE; icon_show(0xFD - 1, now); }
-        else {                                            /* TEXT_END */
+        if (r == TEXT_PAUSE) {
+            if (sk) { steps_finish(); continue; }
+            state = S_PAUSE; pause_until = now + ts.pause_ms; break;
+        }
+        if (r == TEXT_WAIT) {
+            if (sk) continue;
+            state = S_WAIT; icon_show(0xFA - 1, now);
+        } else if (r == TEXT_PAGE) {
+            if (sk) { memset(textl, 0, sizeof textl); ts.x = ts.margin; ts.y = TEXT_Y; ts.wrapped = 0; continue; }
+            state = S_PAGE; icon_show(0xFD - 1, now);
+        } else {                                          /* TEXT_END */
             if (vm.nchoices && choice_y0 < 0) {           /* prompt of a choice done */
+                skip_mode = 0;                            /* 0x410330: stop skip at choices */
                 choice_y0 = ts.y + 30 + 12; choice_cur = 0; state = S_CHOICE; draw_choices();
             } else after_text(now);
         }
@@ -1394,19 +1630,28 @@ static void type_update(uint32_t now) {
 static void run_vm(uint32_t now) {
     vm.nchoices = 0;
     int r = vm_run(&vm);
+    if (staff_active) { state = S_STAFF; return; }
     switch (r) {
     case VM_MSG: choice_y0 = 0; begin_message(vm.msg, now); break;
     case VM_CHOICE:
+        gs_choice_before();                              /* 0x40FC20 */
         choice_y0 = -1;                                  /* set after the prompt is typed */
         begin_message(vm.msg, now);
         break;
-    case VM_WAIT: state = S_SLEEP; sleep_until = now + vm.wait_ms; break;
-    case VM_END: title_open(); break;
+    case VM_WAIT:
+        if (skipping()) { steps_finish(); state = S_END; run_vm(now); break; }
+        state = S_SLEEP; sleep_until = now + vm.wait_ms; break;
+    case VM_END:
+        in_game = 0; skip_mode = 0; can_skip = 0;
+        mus_do(MUS_FADE_STOP, 0, 0); mus_cur = 0xFF; mus_state = 0;
+        title_return();
+        break;
     default: state = S_END; snprintf(status, sizeof status, "ERROR: %s", vm.error); break;
     }
 }
 
 static void press_a(uint32_t now) {
+    if (skip_mode) { skip_mode = 0; return; }
     switch (state) {
     case S_TYPE: if (!ts.noskip) ts.typing = 0; break;   /* 0x412299 */
     case S_WAIT: case S_PAGE:
@@ -1415,6 +1660,8 @@ static void press_a(uint32_t now) {
         state = S_TYPE; next_char = now;
         break;
     case S_CHOICE:
+        gs_choice_after();                               /* 0x40FC50: commit prev-choice snapshot */
+        hist_add(vm.scn_id, vm.choice_msg[choice_cur]);  /* 0x410330: record chosen option */
         vm_choose(&vm, choice_cur);
         vm.nchoices = 0;
         state = S_END;
@@ -1433,8 +1680,9 @@ static void move_choice(int d) {
 static void update(uint32_t now) {
     now_ms = now;
     steps_update(now);
-    if (state == S_PAUSE && (int32_t)(now - pause_until) >= 0) { steps_finish(); state = S_TYPE; next_char = now; }
-    if (state == S_SLEEP && (int32_t)(now - sleep_until) >= 0) { steps_finish(); state = S_END; run_vm(now); }
+    if (state == S_STAFF) { staff_update(now); return; }
+    if (state == S_PAUSE && ((int32_t)(now - pause_until) >= 0 || skipping())) { steps_finish(); state = S_TYPE; next_char = now; }
+    if (state == S_SLEEP && ((int32_t)(now - sleep_until) >= 0 || skipping())) { steps_finish(); state = S_END; run_vm(now); }
     type_update(now);
     icon_update(now);
 }
@@ -1516,6 +1764,7 @@ static int sav_decode(uint8_t *d, size_t len) {
     return sum == want;
 }
 
+static void sys_check_cleared(const uint8_t *d);
 static void load_names(const char *dir) {
     size_t len = 0;
     uint8_t *d = NULL;
@@ -1527,8 +1776,10 @@ static void load_names(const char *dir) {
         if (fgetc(f) != EOF) len = 0;
         fclose(f);
     } else if (use_disc) d = disc_read_file(&disc, "LVNS3_99.SAV", &len);
-    if (d && sav_decode(d, len))
+    if (d && sav_decode(d, len)) {
         for (int i = 0; i < 30; i++) names[i] = d[0xB4 + i * 2] | d[0xB5 + i * 2] << 8;
+        sys_check_cleared(d);
+    }
     free(d);
 }
 
@@ -1554,25 +1805,50 @@ static void open_data(const char *dir) {
 }
 
 
-/* ---------------- game state, saves, menus, title ----------------
+/* ---------------- game state, saves, history, system merge ----------------
  * A save is the game-state block of LVNS3.EXE (0x434C40, 9028 bytes) as it was
  * when the current message began (0x40FCB0), encrypted (0x405300). Offsets: 0xB4
  * names, 0xF0 weather, 0xF2 character draw order[6], 0xFE script position (the
  * message opcode), 0x100 script, 0x102 music, 0x103 sound effect, 0x10A..0x10D
  * background / V CG / H CG, 0x10E characters[6], 0x11A colour filter, 0x120
- * variables (0x1B2.. the save time), 0x1BA "not a normal save". Loading follows
- * 0x40FD10. Saves are LVNS3_00..04.SAV beside the data, the same files as the PC
- * version's. */
+ * variables (0x1B2.. the save time), 0x1B9 furthest/clear count, 0x1BA "not a
+ * normal save", 0x1FE flags[512], 0x3FE history (u16 count, u16 pad, 2000*(scn,msg)). */
 static char save_dir[1024] = ".";
-static uint8_t gs_snap[9028], gs_extra[0x5E];          /* extra: flags past variable 0xFF (0x220..0x27D) */
-static int gs_have;
+static uint8_t gs_snap[9028], gs_prev[9028], gs_tmp[9028];
+static int gs_have, have_prev, sys_cleared;            /* have_prev = g_436f86, sys_cleared = g_432368 */
+static uint16_t hist_scn[2000], hist_msg[2000];
+static int hist_cnt;
+static uint8_t clear_count;                            /* 0x1B9 */
 
 static void put16(uint8_t *p, int v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static int get16(const uint8_t *p) { return p[0] | p[1] << 8; }
 
-static void gs_snapshot(void) {
-    uint8_t *g = gs_snap;
-    memset(g, 0, sizeof gs_snap);
+static void sys_check_cleared(const uint8_t *d) {
+    if (d && (d[0x170] || d[0x171] || d[0x1B9])) sys_cleared = 1;
+#ifdef _WIN32
+    HKEY hk;
+    if (RegOpenKeyExA(HKEY_CURRENT_USER, "SoftWare\\Leaf\\ToHeart", 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+        DWORD v = 0, sz = sizeof v, ty = 0;
+        if (RegQueryValueExA(hk, "Ninomae", NULL, &ty, (LPBYTE)&v, &sz) == ERROR_SUCCESS && v) sys_cleared = 1;
+        RegCloseKey(hk);
+    }
+#endif
+}
+
+static void hist_add(int scn_id, int msg_id) {         /* 0x40E620 */
+    if (hist_cnt > 0 && hist_scn[hist_cnt - 1] == (uint16_t)scn_id && hist_msg[hist_cnt - 1] == (uint16_t)msg_id) return;
+    if (hist_cnt >= 2000) {
+        memmove(hist_scn, hist_scn + 500, 1500 * sizeof(uint16_t));
+        memmove(hist_msg, hist_msg + 500, 1500 * sizeof(uint16_t));
+        hist_cnt = 1500;
+    }
+    hist_scn[hist_cnt] = (uint16_t)scn_id;
+    hist_msg[hist_cnt] = (uint16_t)msg_id;
+    hist_cnt++;
+}
+
+static void gs_pack(uint8_t *g) {
+    memset(g, 0, 9028);
     for (int i = 0; i < 30; i++) put16(g + 0xB4 + i * 2, names[i]);
     g[0xF0] = (uint8_t)weather;
     for (int s = 0; s < 6; s++) {                      /* rank of each character in drawing order */
@@ -1585,10 +1861,20 @@ static void gs_snapshot(void) {
     g[0x10A] = (uint8_t)shown_bg; g[0x10B] = (uint8_t)shown_bg; g[0x10C] = (uint8_t)shown_v; g[0x10D] = (uint8_t)shown_h;
     for (int s = 0; s < 6; s++) put16(g + 0x10E + s * 2, slot_id(s));
     g[0x11A] = (uint8_t)filter;
-    memcpy(g + 0x120, vm.var, 256);
-    memcpy(g + 0x220, gs_extra, sizeof gs_extra);
-    gs_have = 1;
+    memcpy(g + 0x120, vm.var, 208);                    /* vars 0..0xCF */
+    g[0x1B9] = clear_count;
+    memcpy(g + 0x1FE, gs_flags, 512);
+    put16(g + 0x3FE, hist_cnt);
+    for (int i = 0; i < hist_cnt && i < 2000; i++) {
+        put16(g + 0x402 + i * 4, hist_scn[i]);
+        put16(g + 0x404 + i * 4, hist_msg[i]);
+    }
 }
+
+static void gs_snapshot(void) { gs_pack(gs_snap); gs_have = 1; }
+static void gs_choice_before(void) { gs_pack(gs_tmp); }       /* 0x40FC20 */
+static void gs_choice_after(void) { memcpy(gs_prev, gs_tmp, sizeof gs_prev); have_prev = 1; }   /* 0x40FC50 */
+static void gs_save_prev_choice(void) { gs_pack(gs_prev); have_prev = 1; }                      /* 0x40FCE0 */
 
 static void sav_encode(uint8_t *d) {                    /* 0x405300 */
     uint32_t sum = 0;
@@ -1600,7 +1886,7 @@ static void sav_encode(uint8_t *d) {                    /* 0x405300 */
     d[0x11C] = (uint8_t)sum; d[0x11D] = (uint8_t)(sum >> 8); d[0x11E] = (uint8_t)(sum >> 16); d[0x11F] = (uint8_t)(sum >> 24);
 }
 
-static int sav_read(int slot, uint8_t *d) {
+static int sav_read_raw(int slot, uint8_t *d) {
     char path[1100];
     snprintf(path, sizeof path, "%s/LVNS3_%02d.SAV", save_dir, slot);
     FILE *f = fopen(path, "rb");
@@ -1608,13 +1894,14 @@ static int sav_read(int slot, uint8_t *d) {
     size_t n = fread(d, 1, 9028, f);
     int extra = fgetc(f) != EOF;
     fclose(f);
-    return n == 9028 && !extra && sav_decode(d, 9028) && !d[0x1BA];
+    return n == 9028 && !extra && sav_decode(d, 9028);
 }
 
-static int game_save(int slot) {                        /* 0x405220 */
-    if (!gs_have) return -1;
-    uint8_t d[9028];
-    memcpy(d, gs_snap, sizeof d);
+static int sav_read(int slot, uint8_t *d) {
+    return sav_read_raw(slot, d) && !d[0x1BA];
+}
+
+static int sav_write_raw(int slot, uint8_t *d) {
     time_t t = time(NULL); struct tm *tm = localtime(&t);
     put16(d + 0x1B2, tm->tm_year + 1900);
     d[0x1B4] = (uint8_t)(tm->tm_mon + 1); d[0x1B5] = (uint8_t)tm->tm_mday;
@@ -1629,21 +1916,85 @@ static int game_save(int slot) {                        /* 0x405220 */
     return ok ? 0 : -1;
 }
 
+/* 0x405430: merge cleared-route vars (0x50..0x8B), flags[512], and max 0x1B9 from LVNS3_99.SAV */
+static void sys_load_merge(void) {
+    uint8_t s[9028];
+    if (!sav_read_raw(99, s)) return;
+    for (int i = 80; i < 140; i++) vm.var[i] |= s[0x120 + i];
+    for (int i = 0; i < 512; i++) gs_flags[i] |= s[0x1FE + i];
+    if (s[0x1B9] > clear_count) clear_count = s[0x1B9];
+    sys_check_cleared(s);
+}
+
+/* 0x405630: merge current cleared-route vars, flags[512], names, and max 0x1B9 into LVNS3_99.SAV */
+static void sys_save_merge(void) {
+    uint8_t s[9028];
+    if (!sav_read_raw(99, s)) memset(s, 0, sizeof s);
+    for (int i = 0; i < 30; i++) put16(s + 0xB4 + i * 2, names[i]);
+    for (int i = 80; i < 140; i++) s[0x120 + i] |= vm.var[i];
+    for (int i = 0; i < 512; i++) s[0x1FE + i] |= gs_flags[i];
+    if (clear_count > s[0x1B9]) s[0x1B9] = clear_count;
+    s[0x1AF] = 1; s[0x1BA] = 1;
+    sys_check_cleared(s);
+    sav_write_raw(99, s);
+}
+
+static int game_save(int slot) {                        /* 0x405220 + 0x405630 */
+    if (!gs_have) return -1;
+    uint8_t d[9028];
+    memcpy(d, gs_snap, sizeof d);
+    d[0x1BA] = 0;
+    int r = sav_write_raw(slot, d);
+    sys_save_merge();
+    return r;
+}
+
+static int game_slot;
+/* 0x40CA90 opcode 0x94: ending save processing (updates slot + LVNS3_99.SAV) */
+static void ending_save(void) {
+    uint8_t d[9028];
+    if (!sav_read_raw(game_slot, d)) gs_pack(d);
+    for (int i = 80; i < 140; i++) d[0x120 + i] = vm.var[i];
+    for (int i = 0; i < 512; i++) d[0x1FE + i] = gs_flags[i];
+    if (d[0x1BA] == 1) { d[0x1B9] = 0; d[0x1AF] = 1; }
+    else if (d[0x1B9] != 0xFF) d[0x1B9]++;
+    d[0x1BA] = 0;
+    if (vm.scn_id >= 0 && vm.scn_id < 4096) {
+        d[0x1FE + (vm.scn_id >> 3)] |= (uint8_t)(1 << (vm.scn_id & 7));
+        gs_flags[vm.scn_id >> 3] |= (uint8_t)(1 << (vm.scn_id & 7));
+    }
+    if (d[0x1B9] > clear_count) clear_count = d[0x1B9];
+    for (int i = 0; i < 30; i++) put16(d + 0xB4 + i * 2, names[i]);
+    sav_write_raw(game_slot, d);
+    sys_save_merge();
+    sys_cleared = 1;
+}
+
 static void run_vm(uint32_t now);
-static int game_load(int slot) {                        /* 0x40FD10 */
-    uint8_t g[9028];
-    if (!sav_read(slot, g)) return -1;
+static int game_load_buf(const uint8_t *g, int from_prev) {   /* 0x40FD10 */
     qh = qt = 0; q_started = 0;
+    have_prev = 0; skip_mode = 0;
     audio_music_stop(); mus_cur = 0xFF; mus_state = 0; mus_queue = 0;
     audio_se_unload(); se_cur = 0xFF;
     weather = 0; weather_next = 0; filter = filter_next = 0;
     clear_slots(); pal_cur[0] = pal_cur[1] = pal_old[0] = pal_old[1] = -1;
     fill(clean, rgb(0, 0, 0)); fill(back, rgb(0, 0, 0)); fill(screen, rgb(0, 0, 0)); memset(textl, 0, sizeof textl);
     for (int i = 0; i < 30; i++) names[i] = (uint16_t)get16(g + 0xB4 + i * 2);
-    if (vm_resume(&vm, get16(g + 0x100), get16(g + 0xFE)) != 0) return -1;
     memcpy(vm.var, g + 0x120, 210);                    /* variables 0..0xD1 */
-    memcpy(vm.var + 0xDE, g + 0x1FE, 0x22);            /* flags (0x434E3E, 128 bytes) */
-    memcpy(gs_extra, g + 0x220, sizeof gs_extra);
+    memcpy(gs_flags, g + 0x1FE, 512);                  /* flags (0x434E3E, 512 bytes) */
+    clear_count = g[0x1B9];
+    hist_cnt = get16(g + 0x3FE);
+    if (hist_cnt > 2000) hist_cnt = 2000;
+    for (int i = 0; i < hist_cnt; i++) {
+        hist_scn[i] = (uint16_t)get16(g + 0x402 + i * 4);
+        hist_msg[i] = (uint16_t)get16(g + 0x404 + i * 4);
+    }
+    sys_load_merge();
+    in_game = 0;                                       /* don't auto-add CGs during restore */
+    prev_scn_id = -1;
+    if (vm_resume(&vm, get16(g + 0x100), get16(g + 0xFE)) != 0) return -1;
+    prev_scn_id = vm.scn_id;
+    can_skip = (vm.scn_id >= 0 && vm.scn_id < 4096 && (gs_flags[vm.scn_id >> 3] & (1 << (vm.scn_id & 7)))) || (vm.scn_id >= 32 && vm.scn_id < 128);
     shown_bg = shown_v = shown_h = 0xFF;
     if (g[0x102] != 0xFF) mus_play(g[0x102], 1);
     if (g[0x10A] != 0xFF) { h_bg(g[0x10B]); shown_bg = g[0x10B]; }
@@ -1655,11 +2006,124 @@ static int game_load(int slot) {                        /* 0x40FD10 */
     if (g[0x103] != 0xFF) se_load(g[0x103]);
     if (g[0x11A]) { filter = g[0x11A]; compose(); }
     weather_set(g[0xF0]);
+    in_game = 1;
+    (void)from_prev;
     disp = disp_from = D_BLACK;
     in_effect(0);                                       /* fade in */
     enqueue(ST_WAIT, 0, 300, 0, 0);
     state = S_SLEEP; sleep_until = now_ms + 1100;
     return 0;
+}
+static int game_load(int slot) {
+    uint8_t g[9028];
+    if (!sav_read(slot, g)) return -1;
+    return game_load_buf(g, 0);
+}
+static int game_load_prev(void) {
+    if (!have_prev) return -1;
+    return game_load_buf(gs_prev, 1);
+}
+
+/* ---------------- Memories Album (LVNS3.ALB, 0x410A90) ----------------
+ * 8448 bytes (0x2100): 0..226 random key, 0xE4 int32 count (0..256), 0xE8 date_hide,
+ * 0xEC entries[256][32], 0x20F4 u32 checksum. Encrypted identically to .SAV with mod 227. */
+static uint8_t alb_buf[0x2100];
+static int alb_count, alb_date_hide, alb_idx, alb_ghost_idx;
+static int alb_sort_mode, alb_from_viewer;
+
+static void alb_load(void) {                           /* 0x410880 + 0x410710 */
+    alb_count = 0; alb_date_hide = 0;
+    char path[1100]; snprintf(path, sizeof path, "%s/LVNS3.ALB", save_dir);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    size_t n = fread(alb_buf, 1, 0x2100, f);
+    int extra = fgetc(f) != EOF;
+    fclose(f);
+    if (n != 0x2100 || extra) return;
+    uint32_t want = alb_buf[0x20F4] | alb_buf[0x20F5] << 8 | alb_buf[0x20F6] << 16 | (uint32_t)alb_buf[0x20F7] << 24;
+    for (int i = 227; i < 0x2100; i++) alb_buf[i] = (uint8_t)(alb_buf[i] - alb_buf[i % 227] - i);
+    alb_buf[0x20F4] = alb_buf[0x20F5] = alb_buf[0x20F6] = alb_buf[0x20F7] = 0;
+    uint32_t sum = 0;
+    for (int i = 0; i < 0x2100; i++) sum += alb_buf[i];
+    if (sum != want) return;
+    alb_count = alb_buf[0xE4] | alb_buf[0xE5] << 8 | alb_buf[0xE6] << 16 | (int)(alb_buf[0xE7] << 24);
+    if (alb_count < 0 || alb_count > 256) alb_count = 0;
+    alb_date_hide = alb_buf[0xE8];
+}
+
+static void alb_save(void) {                           /* 0x4108F0 + 0x410630 */
+    uint8_t d[0x2100];
+    memcpy(d, alb_buf, sizeof d);
+    for (int i = 0; i < 227; i++) d[i] = (uint8_t)wrnd();
+    d[0xE4] = (uint8_t)alb_count; d[0xE5] = (uint8_t)(alb_count >> 8);
+    d[0xE6] = (uint8_t)(alb_count >> 16); d[0xE7] = (uint8_t)(alb_count >> 24);
+    d[0xE8] = (uint8_t)alb_date_hide;
+    for (int i = 0; i < 3; i++) d[0xE9 + i] = (uint8_t)wrnd();
+    for (int i = 0; i < 5; i++) d[0x20EC + i] = (uint8_t)wrnd();
+    for (int i = 0; i < 6; i++) d[0x20F8 + i] = (uint8_t)wrnd();
+    d[0x20F4] = d[0x20F5] = d[0x20F6] = d[0x20F7] = 0;
+    uint32_t sum = 0;
+    for (int i = 0; i < 0x2100; i++) sum += d[i];
+    for (int i = 227; i < 0x2100; i++) d[i] = (uint8_t)(d[i] + d[i % 227] + i);
+    d[0x20F4] = (uint8_t)sum; d[0x20F5] = (uint8_t)(sum >> 8);
+    d[0x20F6] = (uint8_t)(sum >> 16); d[0x20F7] = (uint8_t)(sum >> 24);
+    char path[1100]; snprintf(path, sizeof path, "%s/LVNS3.ALB", save_dir);
+    FILE *f = fopen(path, "wb");
+    if (f) { fwrite(d, 1, 0x2100, f); fclose(f); }
+}
+
+static uint8_t *alb_entry(int i) { return alb_buf + 0xEC + i * 32; }
+
+static int alb_add(int check_date) {                   /* 0x410930 */
+    uint16_t ord[6], cid[6];
+    for (int s = 0; s < 6; s++) {
+        cid[s] = (uint16_t)slot_id(s);
+        int r = 0xFFFF;
+        if (slots[s].id >= 0) { r = 0; for (int t = 0; t < 6; t++) if (slots[t].id >= 0 && slots[t].order < slots[s].order) r++; }
+        ord[s] = (uint16_t)r;
+    }
+    for (int i = 0; i < alb_count; i++) {
+        uint8_t *e = alb_entry(i);
+        if (e[0] != (uint8_t)shown_bg || e[1] != (uint8_t)shown_v || e[2] != (uint8_t)shown_h) continue;
+        int same = 1;
+        for (int s = 0; s < 6; s++)
+            if (get16(e + 8 + s * 2) != cid[s] || get16(e + 20 + s * 2) != ord[s]) { same = 0; break; }
+        if (same && check_date && (e[5] != vm.var[0xAB] || e[6] != vm.var[0xAD])) same = 0;
+        if (same) return 0;
+    }
+    if (alb_count >= 256) return 0;
+    uint8_t *e = alb_entry(alb_count++);
+    memset(e, 0, 32);
+    e[0] = (uint8_t)shown_bg; e[1] = (uint8_t)shown_v; e[2] = (uint8_t)shown_h;
+    e[3] = (uint8_t)weather; e[4] = (uint8_t)filter;
+    e[5] = vm.var[0xAB]; e[6] = vm.var[0xAD]; e[7] = 0;
+    for (int s = 0; s < 6; s++) { put16(e + 8 + s * 2, cid[s]); put16(e + 20 + s * 2, ord[s]); }
+    return 1;
+}
+
+static int alb_char_id(const uint8_t *e) {             /* 0x411080: heroine index 0..7, or 8 = other */
+    int v = 8;
+    if (e[0] != 0xFF) {
+        for (int s = 0; s < 6; s++) {
+            int c = get16(e + 8 + s * 2) >> 8;
+            if (c == 18 || c == 26 || c == 29) c = 1;
+            if (c == 19) c = 2;
+            if (c == 22) c = 6;
+            if (c == 10 || c == 17) c = 8;
+            if (c > 0) c--;
+            if (c >= 0 && c < 8) return c;
+        }
+    } else if (e[2] != 0xFF) v = (e[2] >> 4) - 1;
+    else v = (e[1] >> 4) - 1;
+    return (v >= 0 && v <= 8) ? v : 8;
+}
+
+static void day_to_md(int d, int *mon, int *day) {
+    int k = d - 1;
+    if (k >= 0 && k < 31) { *mon = 3; *day = k + 1; }
+    else if (k >= 31 && k < 61) { *mon = 4; *day = k - 30; }
+    else if (k >= 61 && k <= 91) { *mon = 5; *day = k - 60; }
+    else { *mon = 0; *day = 0xFF; }
 }
 
 /* ---- menus: texts are the EXE's (glyph strings, .data) ---- */
@@ -1673,7 +2137,7 @@ static const uint8_t *exe_str(uint32_t table, int i) {
     return exe_ptr((uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24));
 }
 /* the box a menu item covers, for the mouse (0x403B40 keeps it per item) */
-static int mt_x0, mt_y0, mt_x1, mt_y1, mt_end_y;
+static int mt_x0, mt_y0, mt_x1, mt_y1, mt_end_x, mt_end_y;
 static void mt_glyph(void *ctx, int g, int x, int y, int colour, int shadow) {
     if (x < mt_x0) mt_x0 = x;
     if (y < mt_y0) mt_y0 = y;
@@ -1681,36 +2145,172 @@ static void mt_glyph(void *ctx, int g, int x, int y, int colour, int shadow) {
     if (y + 24 > mt_y1) mt_y1 = y + 24;
     glyph_cb(ctx, g, x, y, colour, shadow);
 }
-static void menu_text(const uint8_t *s, int x, int y, int colour) {   /* msg_run(x, y, s, colour, 0xE4, 0, 0) */
+static void menu_text_sh(const uint8_t *s, int x, int y, int colour, int shadow) {
     mt_x0 = mt_y0 = 1 << 20; mt_x1 = mt_y1 = -1;
     if (!s) return;
     TextState t = ts;
     text_begin(&t, s, 256);                            /* the interpreter stops at the end code (0xAF) */
-    t.x = t.margin = x; t.y = y; t.wrapped = 0; t.ctrl = NULL; t.colour = colour; t.shadow = 0xE4; t.names = names;
+    t.x = t.margin = x; t.y = y; t.wrapped = 0; t.ctrl = NULL; t.colour = colour; t.shadow = shadow; t.names = names;
     t.glyph = mt_glyph;
-    int lx = t.x, ly = t.y;
     while (t.p < t.end) {
-        lx = t.x; ly = t.y;
         if (text_run(&t, 1) == TEXT_END) break;
     }
-    (void)lx; (void)ly; mt_end_y = t.y;
+    mt_end_x = t.x; mt_end_y = t.y;
     if (mt_x1 < 0) { mt_x0 = t.margin; mt_y0 = t.y - 30; mt_x1 = mt_x0 + 24; mt_y1 = mt_y0 + 24; }   /* the blank item */
 }
+static void menu_text(const uint8_t *s, int x, int y, int colour) { menu_text_sh(s, x, y, colour, 0xE4); }
 
-enum { M_NONE, M_RCLICK, M_SLOTS, M_TITLE, M_HIDE, M_TOP, M_CONFIRM, M_NOTE };
-static int menu = M_NONE, menu_cur, menu_n, menu_slots_save, menu_ret, game_slot, quit_req;
+/* 0x41E280: full-width decimal number (width 0 = natural, zero_pad, overflow -> dash 0x429BA0) */
+static void draw_num(int x, int y, int val, int width, int zero_pad, int col) {
+    char buf[16]; snprintf(buf, sizeof buf, "%d", val);
+    int len = (int)strlen(buf);
+    if (width > 0 && len > width) {
+        const uint8_t *dp = exe_ptr(0x429BA0);
+        int dg = dp ? (dp[0] << 8 | dp[1]) - 1 : -1;
+        for (int i = 0; i < width; i++, x += 24) if (dg >= 0) glyph_cb(NULL, dg, x, y, col, 0xE4);
+        mt_end_x = x; mt_end_y = y; return;
+    }
+    int pad = width > len ? width - len : 0;
+    for (int i = 0; i < pad; i++, x += 24)
+        if (zero_pad) glyph_cb(NULL, ascii_glyph('0'), x, y, col, 0xE4);
+    for (int i = 0; i < len; i++, x += 24) glyph_cb(NULL, ascii_glyph(buf[i]), x, y, col, 0xE4);
+    mt_end_x = x; mt_end_y = y;
+}
+
+static void alb_draw_stamp(uint32_t *dst, const uint8_t *e) {   /* 0x4111B0: red camera date stamp */
+    int mon, day; day_to_md(e[5], &mon, &day);
+    const uint8_t *sp = exe_ptr(0x4296EC);
+    int sep = sp ? (sp[0] << 8 | sp[1]) - 1 : -1;
+    uint32_t sav_textl_zero = 1; (void)sav_textl_zero;
+    /* draw temporarily into textl, then composite onto dst */
+    uint32_t *tmp = calloc(W * H, 4);
+    memcpy(tmp, textl, W * H * 4); memset(textl, 0, sizeof textl);
+    if (day == 0xFF) {
+        draw_num(400, 450, 999, 2, 1, 0xE8);
+        if (sep >= 0) glyph_cb(NULL, sep, 448, 450, 0xE8, 0xE4);
+        draw_num(472, 450, 999, 2, 1, 0xE8);
+        draw_num(528, 450, 9999, 3, 1, 0xE8);
+    } else {
+        draw_num(400, 450, mon, 2, 1, 0xE8);
+        if (sep >= 0) glyph_cb(NULL, sep, 448, 450, 0xE8, 0xE4);
+        draw_num(472, 450, day, 2, 1, 0xE8);
+        menu_text(exe_str(0x429D80, e[6] < 7 ? e[6] : 0), 528, 450, 0xE8);
+    }
+    for (int i = 0; i < W * H; i++) if (textl[i]) dst[i] = textl[i];
+    memcpy(textl, tmp, W * H * 4); free(tmp);
+}
+
+static void alb_render(const uint8_t *e) {             /* 0x411350 */
+    int prev_ig = in_game; in_game = 0;
+    weather_set(0); filter = filter_next = 0;
+    clear_slots(); pal_cur[0] = pal_cur[1] = -1;
+    if (e[0] != 0xFF) {
+        h_bg(e[0]);
+        if (e[0] % 50 == 39 && (wrnd() * 2 >> 8) == 0) {       /* ghost photo Easter egg */
+            alb_ghost_idx = (alb_ghost_idx + 1) % 10;
+            h_chr(0, 0x1701 + alb_ghost_idx);
+        }
+        for (int l = 0; l < 6; l++)
+            for (int s = 0; s < 6; s++)
+                if (get16(e + 20 + s * 2) == l && get16(e + 8 + s * 2) != 0xFFFF)
+                    h_chr(s, get16(e + 8 + s * 2));
+    } else if (e[1] != 0xFF) h_cg('V', e[1]);
+    else if (e[2] != 0xFF) h_cg('H', e[2]);
+    if (e[4]) { filter = e[4]; compose(); }
+    if (!alb_date_hide) alb_draw_stamp(back, e);
+    if (e[0] != 0xFF) weather_set(e[3]);
+    in_game = prev_ig;
+}
+
+static void alb_sort_exec(int mode, int dedup) {       /* 0x410BC0 */
+    uint8_t tmp[256][32];
+    int n = alb_count;
+    for (int i = 0; i < n; i++) { memcpy(tmp[i], alb_entry(i), 32); tmp[i][7] = 1; }
+    if (dedup) {
+        for (int i = 0; i < n; i++) {
+            if (!tmp[i][7]) continue;
+            for (int j = i + 1; j < n; j++) {
+                if (tmp[i][0] != tmp[j][0] || tmp[i][1] != tmp[j][1] || tmp[i][2] != tmp[j][2]) continue;
+                int same = 1;
+                for (int s = 0; s < 6; s++)
+                    if (get16(tmp[i] + 8 + s * 2) != get16(tmp[j] + 8 + s * 2) ||
+                        get16(tmp[i] + 20 + s * 2) != get16(tmp[j] + 20 + s * 2)) { same = 0; break; }
+                if (same) tmp[j][7] = 0;
+            }
+        }
+    }
+    alb_count = 0;
+    if (mode == 0) {
+        for (int d = 0; d < 70; d++)
+            for (int i = 0; i < n; i++) if (tmp[i][7] && tmp[i][5] == d) { tmp[i][7] = 0; memcpy(alb_entry(alb_count++), tmp[i], 32); }
+        for (int i = 0; i < n; i++) if (tmp[i][7] && tmp[i][5] == 0xFF) { tmp[i][7] = 0; memcpy(alb_entry(alb_count++), tmp[i], 32); }
+        for (int i = 0; i < n; i++) if (tmp[i][7]) { tmp[i][7] = 0; memcpy(alb_entry(alb_count++), tmp[i], 32); }
+    } else if (mode == 1) {
+        for (int c = 0; c < 9; c++)
+            for (int i = 0; i < n; i++) if (tmp[i][7] && alb_char_id(tmp[i]) == c) { tmp[i][7] = 0; memcpy(alb_entry(alb_count++), tmp[i], 32); }
+    } else {
+        for (int i = 0; i < n; i++) if (tmp[i][7] && tmp[i][0] != 0xFF) { tmp[i][7] = 0; memcpy(alb_entry(alb_count++), tmp[i], 32); }
+        for (int i = 0; i < n; i++) if (tmp[i][7] && tmp[i][1] != 0xFF) { tmp[i][7] = 0; memcpy(alb_entry(alb_count++), tmp[i], 32); }
+        for (int i = 0; i < n; i++) if (tmp[i][7] && tmp[i][2] != 0xFF) { tmp[i][7] = 0; memcpy(alb_entry(alb_count++), tmp[i], 32); }
+    }
+    alb_save();
+}
+
+/* ---------------- Menus ---------------- */
+enum {
+    M_NONE, M_RCLICK, M_SLOTS, M_TITLE, M_HIDE, M_TOP, M_CONFIRM, M_NOTE,
+    M_ALB_MAIN, M_ALB_VMENU, M_ALB_INFO, M_ALB_SORT, M_ALB_SORT_Q, M_ALB_INIT, M_ALB_DATE, M_ALB_RATE,
+    M_MUSIC, M_AFFECTION
+};
+static int menu = M_NONE, menu_cur, menu_n, menu_slots_save, menu_ret, quit_req;
 static uint32_t textl_save[W * H];
 static int menu_state_save;
-static int menu_rect[8][4];
-static uint32_t confirm_q, note_msg; static int note_x, note_y, confirm_what;
+static int menu_rect[12][4];
+static uint32_t confirm_q, note_msg;
+static int note_x, note_y, confirm_what, note_ret, pending_slot, note_alb_cnt;
+static int music_play_idx, music_sel_idx;
+static int alb_info_idx, alb_info_orig;
+static int rclick_has_date;
+static int names_from_rclick;
+static int backlog_idx, backlog_hover;
+static Scn backlog_scn; static int backlog_scn_id = -1;
+
 static void menu_keep(int i) { menu_rect[i][0] = mt_x0; menu_rect[i][1] = mt_y0; menu_rect[i][2] = mt_x1; menu_rect[i][3] = mt_y1 + 6; }
+
+static void music_draw_track(int idx, int y) {         /* 0x406B60 */
+    const uint8_t *t = exe_ptr(0x429778);
+    if (t) {
+        uint8_t buf[32]; memcpy(buf, t, 16);
+        const uint8_t *zp = exe_ptr(0x429B81);
+        uint8_t z = zp ? *zp : 0x36;
+        buf[9] = (uint8_t)(z + idx / 10);
+        buf[11] = (uint8_t)(z + idx % 10);
+        menu_text(buf, 240, y, 0xE5);
+    }
+    menu_text(exe_str(0x429AF8, idx), 384, y, 0xE5);
+    const uint8_t *cp = exe_ptr(0x425BA8 + idx * 2);
+    int cat = cp ? (cp[0] | cp[1] << 8) : 0;
+    menu_text(exe_str(0x429808, cat), 240, y + 30, 0xE5);
+}
 
 static void menu_draw(void) {
     memset(textl, 0, sizeof textl);
-    if (menu == M_RCLICK) {                            /* 0x415110: items at (240, 140), 34 px apart */
+    if (menu == M_RCLICK) {                            /* 0x415110: date header + 8 or 10 items */
+        int mon, day; day_to_md(vm.var[0xAB], &mon, &day);
+        rclick_has_date = (day != 0xFF);
+        if (rclick_has_date) {
+            int dy = sys_cleared ? 48 : 80;
+            static const int MSEP[2] = {0x02E6, 0x06CD};
+            draw_num(208, dy, mon, 1, 0, 0xE5);
+            glyph_cb(NULL, MSEP[0] - 1, mt_end_x, dy, 0xE5, 0xE4);
+            draw_num(mt_end_x + 24, dy, day, 2, 0, 0xE5);
+            glyph_cb(NULL, MSEP[1] - 1, mt_end_x, dy, 0xE5, 0xE4);
+            menu_text(exe_str(0x429D80, vm.var[0xAD] < 7 ? vm.var[0xAD] : 0), 336, dy, 0xE5);
+        }
+        int y0 = (rclick_has_date ? 140 : 100) - (sys_cleared ? 32 : 0);
         for (int i = 0; i < menu_n; i++) {
-            int en = i != 3 && i != 4 && i != 6;       /* 回想, 名前変更, アルバム: not done yet */
-            menu_text(exe_str(0x429218, i), 240, 140 + i * 34, !en ? 0xE7 : i == menu_cur ? 0xE5 : 0xE6);
+            int en = !(i == 8 && !have_prev) && !(i == 3 && hist_cnt < 2);
+            menu_text(exe_str(0x429218, i), 240, y0 + i * 34, !en ? 0xE7 : i == menu_cur ? 0xE5 : 0xE6);
             menu_keep(i);
         }
     } else if (menu == M_SLOTS) {                      /* 0x414C30: five frames 86 px high from y 40 */
@@ -1729,7 +2329,6 @@ static void menu_draw(void) {
             if (sav_read(k, d) && !d[0x1BA]) {         /* 0x404F40: name (0xCC) and the time it was saved */
                 int x = 272;
                 for (int i = 0; i < 6; i++, x += 24) { int v = get16(d + 0xCC + i * 2); if (v != 0xFFFF) glyph_cb(NULL, v - 1, x, 56 + k * 86, k == menu_cur ? 0xE5 : 0xE6, 0xE4); }
-                /* 0x414980: "%!2d月%!2d日%!2d時%!2d分", digits space-padded to two cells */
                 static const int SEP[4] = {0x02E6, 0x06CD, 0x0403, 0x0786};   /* 0x429BB2.. */
                 int val[4] = {d[0x1B4], d[0x1B5], d[0x1B6], d[0x1B7]}, xx = 272, col = k == menu_cur ? 0xE5 : 0xE6;
                 for (int j = 0; j < 4; j++) {
@@ -1740,7 +2339,7 @@ static void menu_draw(void) {
                 }
             } else menu_text(exe_ptr(0x429BC0), 272, (k + 1) * 86, k == menu_cur ? 0xE5 : 0xE6);
         }
-    } else if (menu == M_TITLE) {                      /* 0x429150 at (236, 280): 続きから / 初めから */
+    } else if (menu == M_TITLE) {                      /* 0x429150 at (236, 280): 続きから / 初めから [/ おまけ] */
         for (int i = 0; i < menu_n; i++) {
             menu_text(exe_str(0x429150, i), 236, 280 + i * 34, i == menu_cur ? 0xE5 : 0xE6);
             menu_keep(i);
@@ -1752,19 +2351,147 @@ static void menu_draw(void) {
         for (int i = 0; i < 2; i++) { menu_text(exe_str(0x4293A0, i), 272, y + i * 34, i == menu_cur ? 0xE5 : 0xE6); menu_keep(i); }
     } else if (menu == M_NOTE) {
         menu_text(exe_ptr(note_msg), note_x, note_y, 0xE5);
+        if (note_alb_cnt) {                            /* 0x415110 case 6: "%3d / %d 枚" */
+            draw_num(192, 200, alb_count, 3, 0, 0xE5);
+            menu_text(exe_ptr(0x429640), mt_end_x, 200, 0xE5);
+            draw_num(mt_end_x, 200, alb_count, 0, 0, 0xE5);
+            menu_text(exe_ptr(0x429650), mt_end_x, 200, 0xE5);
+        }
         menu_rect[0][0] = 0; menu_rect[0][1] = 0; menu_rect[0][2] = W; menu_rect[0][3] = H;
     } else if (menu == M_TOP) {                        /* 0x40DD40: 0x429070 at (240, 280); item 5 is blank at (416, 252) */
         for (int i = 0; i < menu_n; i++) {
             menu_text(exe_str(0x429070, i), 240, 280 + i * 34, i == menu_cur ? 0xE5 : 0xE6);
             menu_keep(i);
         }
+    } else if (menu == M_ALB_MAIN) {                   /* 0x410A90 */
+        menu_text(exe_ptr(0x429028), 232, 128, 0xE5);
+        for (int i = 0; i < 6; i++) {
+            menu_text(exe_str(0x429548, i), 240, 180 + i * 34, i == menu_cur ? 0xE5 : 0xE6);
+            menu_keep(i);
+        }
+    } else if (menu == M_ALB_VMENU) {                  /* 0x4114F0 viewer popup menu */
+        for (int i = 0; i < 6; i++) {
+            int en = (i == 0 ? alb_idx > 0 : i == 1 ? alb_idx < alb_count - 1 : i == 4 ? alb_count > 0 : 1);
+            menu_text(exe_str(0x4295D0, i), 240, 140 + i * 34, !en ? 0xE7 : i == menu_cur ? 0xE5 : 0xE6);
+            menu_keep(i);
+        }
+    } else if (menu == M_ALB_INFO) {                   /* 0x4117D0 photo info + jump */
+        const uint8_t *e = alb_entry(alb_info_idx);
+        menu_text(exe_ptr(0x429630), 272, 80, 0xE5);
+        draw_num(192, 120, alb_info_idx + 1, 3, 0, 0xE5);
+        menu_text(exe_ptr(0x429640), mt_end_x, 120, 0xE5);
+        draw_num(mt_end_x, 120, alb_count, 0, 0, 0xE5);
+        menu_text(exe_ptr(0x429650), mt_end_x, 120, 0xE5);
+        menu_text(exe_ptr(0x4296F0), 192, 170, 0xE5);
+        int mon, day; day_to_md(e[5], &mon, &day);
+        static const int MSEP[2] = {0x02E6, 0x06CD};
+        if (day != 0xFF) {
+            draw_num(mt_end_x, 170, mon, 0, 0, 0xE5);
+            glyph_cb(NULL, MSEP[0] - 1, mt_end_x, 170, 0xE5, 0xE4);
+            draw_num(mt_end_x + 32, 170, day, 0, 0, 0xE5);
+            glyph_cb(NULL, MSEP[1] - 1, mt_end_x, 170, 0xE5, 0xE4);
+            menu_text(exe_str(0x429D80, e[6] < 7 ? e[6] : 0), mt_end_x + 32, 170, 0xE5);
+        } else {
+            draw_num(mt_end_x, 170, 999, 2, 0, 0xE5);
+            glyph_cb(NULL, MSEP[0] - 1, mt_end_x, 170, 0xE5, 0xE4);
+            draw_num(mt_end_x + 32, 170, 999, 2, 0, 0xE5);
+            glyph_cb(NULL, MSEP[1] - 1, mt_end_x, 170, 0xE5, 0xE4);
+        }
+        menu_text(exe_ptr(0x429710), 192, 210, 0xE5);
+        int ch = alb_char_id(e);
+        menu_text(ch < 8 ? exe_str(0x429CB0, ch) : exe_ptr(0x429750), mt_end_x, 210, 0xE5);
+        menu_text(exe_ptr(0x429700), 192, 250, 0xE5);
+        uint32_t tva = e[1] != 0xFF ? 0x429730 : (e[2] != 0xFF && e[2]) ? 0x429740 : 0x429720;
+        menu_text(exe_ptr(tva), mt_end_x, 250, 0xE5);
+        /* 5 buttons at y = 320: <-10, <-, OK (0x429760), ->, 10-> */
+        static const int BX[5] = {160, 248, 288, 352, 392};
+        for (int i = 0; i < 5; i++) {
+            int col = i == menu_cur ? 0xE5 : 0xE6;
+            mt_x0 = BX[i]; mt_y0 = 320; mt_y1 = 344;
+            if (i == 0) { glyph_cb(NULL, 248, BX[i], 320, col, 0xE4); draw_num(BX[i] + 24, 320, 10, 0, 0, col); mt_x1 = mt_end_x; }
+            else if (i == 1) { glyph_cb(NULL, 248, BX[i], 320, col, 0xE4); mt_x1 = BX[i] + 24; }
+            else if (i == 2) { menu_text(exe_ptr(0x429760), BX[i], 320, col); }
+            else if (i == 3) { glyph_cb(NULL, 249, BX[i], 320, col, 0xE4); mt_x1 = BX[i] + 24; }
+            else { draw_num(BX[i], 320, 10, 0, 0, col); glyph_cb(NULL, 249, mt_end_x, 320, col, 0xE4); mt_x1 = mt_end_x + 24; }
+            menu_keep(i);
+        }
+    } else if (menu == M_ALB_SORT) {                   /* 0x410BC0 */
+        menu_text(exe_ptr(0x4294E0), 232, 128, 0xE5);
+        for (int i = 0; i < 3; i++) {
+            menu_text(exe_str(0x429620, i), 240, 180 + i * 34, i == menu_cur ? 0xE5 : 0xE6);
+            menu_keep(i);
+        }
+    } else if (menu == M_ALB_SORT_Q) {
+        menu_text(exe_ptr(0x429658), 200, 180, 0xE5);
+        for (int i = 0; i < 2; i++) { menu_text(exe_str(0x4293A0, i), 288, 220 + i * 34, i == menu_cur ? 0xE5 : 0xE6); menu_keep(i); }
+    } else if (menu == M_ALB_INIT) {                   /* 0x410770 */
+        menu_text(exe_ptr(0x429310), 184, 180, 0xE5);
+        menu_text(exe_ptr(0x429370), 224, 212, 0xE5);
+        int y = mt_end_y + 8;
+        for (int i = 0; i < 2; i++) { menu_text(exe_str(0x4293A0, i), 288, y + i * 34, i == menu_cur ? 0xE5 : 0xE6); menu_keep(i); }
+    } else if (menu == M_ALB_DATE) {                   /* 0x411110 */
+        menu_text(exe_ptr(0x429678), 208, 180, 0xE5);
+        int y = mt_end_y + 8;
+        for (int i = 0; i < 2; i++) { menu_text(exe_str(0x4293A0, i), 288, y + i * 34, i == menu_cur ? 0xE5 : 0xE6); menu_keep(i); }
+    } else if (menu == M_ALB_RATE) {                   /* 0x411F10: CG completion % */
+        int got[9] = {0}, tot[9] = {0}, tgot = 0, ttot = 0;
+        for (int c = 0; c < 9; c++) {
+            const uint8_t *vp = exe_str(0x4278C0, c), *hp = exe_str(0x427938, c);
+            for (int k = 0; vp && vp[k] != 0xFF; k++) {
+                tot[c]++;
+                for (int i = 0; i < alb_count; i++) if (alb_entry(i)[1] == vp[k]) { got[c]++; break; }
+            }
+            for (int k = 0; hp && hp[k] != 0xFF; k++) {
+                tot[c]++;
+                for (int i = 0; i < alb_count; i++) if (alb_entry(i)[2] == hp[k]) { got[c]++; break; }
+            }
+            tgot += got[c]; ttot += tot[c];
+        }
+        int tp = ttot ? tgot * 100 / ttot : 0; if (tp > 100) tp = 100;
+        menu_text(exe_ptr(0x429DA0), 216, 60, 0xE5);
+        draw_num(mt_end_x, 60, tp, 3, 0, 0xE5);
+        menu_text(exe_ptr(0x429DB0), mt_end_x, 60, 0xE5);
+        for (int c = 0; c < 9; c++) {
+            int y = 120 + c * 36, p = tot[c] ? got[c] * 100 / tot[c] : 0; if (p > 100) p = 100;
+            menu_text(c < 8 ? exe_str(0x429CB0, c) : exe_ptr(0x429750), 200, y, 0xE5);
+            draw_num(352, y, p, 3, 0, 0xE5);
+            menu_text(exe_ptr(0x429DB0), mt_end_x, y, 0xE5);
+        }
+        menu_rect[0][0] = 0; menu_rect[0][1] = 0; menu_rect[0][2] = W; menu_rect[0][3] = H;
+    } else if (menu == M_MUSIC) {                      /* 0x406C70: Music Room */
+        menu_text(exe_ptr(0x429768), 260, 80, 0xE5);
+        menu_text(exe_ptr(0x429788), 96, 150, 0xE5);
+        menu_text(exe_ptr(0x4297A8), 96, 180, 0xE5);
+        music_draw_track(music_play_idx, 150);
+        menu_text(exe_ptr(0x429798), 96, 250, 0xE5);
+        menu_text(exe_ptr(0x4297A8), 96, 280, 0xE5);
+        music_draw_track(music_sel_idx, 250);
+        for (int i = 0; i < 4; i++) {
+            menu_text(exe_str(0x429860, i), 0, 0, i == menu_cur ? 0xE5 : 0xE6);
+            menu_keep(i);
+        }
+    } else if (menu == M_AFFECTION) {                  /* 0x406ED0: 好感度チェック */
+        menu_text(exe_ptr(0x429200), 232, 60, 0xE5);
+        for (int i = 0; i < 8; i++) {
+            int y = 120 + i * 36;
+            menu_text(exe_str(0x429CB0, i), 208, y, 0xE5);
+            draw_num(352, y, vm.var[0x14 + i], 3, 0, 0xE5);
+        }
+        menu_rect[0][0] = 0; menu_rect[0][1] = 0; menu_rect[0][2] = W; menu_rect[0][3] = H;
     }
 }
 
 static void menu_open(int m) {
     if (menu == M_NONE) { memcpy(textl_save, textl, sizeof textl); menu_state_save = state; }
     menu = m; menu_cur = 0;
-    menu_n = m == M_RCLICK ? 8 : m == M_SLOTS ? 5 : m == M_TOP ? 6 : 2;
+    if (m == M_RCLICK) { skip_mode = 0; menu_n = sys_cleared ? 10 : 8; }
+    else if (m == M_SLOTS) menu_n = 5;
+    else if (m == M_TOP || m == M_ALB_MAIN || m == M_ALB_VMENU) menu_n = 6;
+    else if (m == M_ALB_INFO) menu_n = 5;
+    else if (m == M_ALB_SORT) menu_n = 3;
+    else if (m == M_MUSIC) menu_n = 4;
+    else if (m == M_ALB_RATE || m == M_AFFECTION || m == M_NOTE) menu_n = 1;
+    else menu_n = 2;
     menu_draw();
 }
 static void menu_close(void) {
@@ -1773,54 +2500,163 @@ static void menu_close(void) {
 }
 
 static void start_game(void);
+static void start_omake(void);
 static void font_cycle(void);
+static void names_start(void);
+static void backlog_open(void);
+
+static void alb_show_cur(void) {
+    qh = qt = 0; q_started = 0; menu = M_NONE; memset(textl, 0, sizeof textl);
+    state = S_ALB_VIEW;
+    out_effect(0);
+    enqueue(ST_ACT, ACT_WEATHER, 0, 0, 0);
+    enqueue(ST_ACT, ACT_ALB, 0, 2, alb_idx);
+    in_effect(0);
+}
+static void alb_open(void) {                           /* 0x410A90 from title */
+    qh = qt = 0; q_started = 0; menu = M_NONE; memset(textl, 0, sizeof textl);
+    state = S_END;
+    out_effect(5);
+    enqueue(ST_ACT, ACT_WEATHER, 0, 0, 0);
+    enqueue(ST_ACT, ACT_MUSIC, 0, 29, 1);
+    enqueue(ST_ACT, ACT_BG, 0, 49, 0);
+    in_effect(0);
+    enqueue(ST_WAIT, 0, 300, 0, 0);
+    enqueue(ST_ANIM, D_DIM, 300, 0, 0);
+    enqueue(ST_ACT, ACT_ALB, 0, 1, 0);
+}
+static void alb_act(int a, int b) {
+    if (a == 1) { state = S_END; menu = M_NONE; menu_open(M_ALB_MAIN); }
+    else if (a == 2) { if (b >= 0 && b < alb_count) alb_render(alb_entry(b)); }
+}
+static void alb_view_click(int right) {
+    if (qh < qt) return;
+    if (!right) {
+        if (alb_idx + 1 < alb_count) { alb_idx++; alb_show_cur(); return; }
+        right = 1;
+    }
+    if (right) {
+        enqueue(ST_ANIM, D_DIM, 300, 0, 0);
+        menu = M_NONE; menu_open(M_ALB_VMENU);
+    }
+}
+
+static void music_open(void) {                         /* 0x406C70 from title */
+    qh = qt = 0; q_started = 0; menu = M_NONE; memset(textl, 0, sizeof textl);
+    state = S_END; music_play_idx = 0; music_sel_idx = 0;
+    out_effect(5);
+    enqueue(ST_ACT, ACT_WEATHER, 0, 0, 0);
+    enqueue(ST_ACT, ACT_BG, 0, 11, 0);
+    enqueue(ST_ACT, ACT_MUSIC, 0, 0, 0);
+    enqueue(ST_ACT, ACT_WEATHER, 0, 4, 0);
+    in_effect(0);
+    enqueue(ST_WAIT, 0, 300, 0, 0);
+    enqueue(ST_ANIM, D_DIM, 300, 0, 0);
+    enqueue(ST_ACT, ACT_MUSIC_ROOM, 0, 1, 0);
+}
+static void music_act(int a) {
+    if (a == 1) { state = S_END; menu = M_NONE; menu_open(M_MUSIC); }
+}
 
 /* returns 1 if the key was used by a menu */
-static int menu_key(int act) {                         /* act: 1 A, 2 up, 3 down, 4 B/menu */
+static int menu_key(int act) {                         /* act: 1 A, 2 up/left, 3 down/right, 4 B/menu */
     if (menu == M_NONE) return 0;
-    if (menu == M_HIDE) { menu_close(); return 1; }
+    if (menu == M_HIDE) {
+        enqueue(ST_ANIM, D_DIM, 300, 0, 0);
+        menu_close();
+        return 1;
+    }
     if (act == 2) { menu_cur = (menu_cur + menu_n - 1) % menu_n; menu_draw(); return 1; }
     if (act == 3) { menu_cur = (menu_cur + 1) % menu_n; menu_draw(); return 1; }
     if (act == 4) {
-        if (menu == M_SLOTS && menu_ret == M_RCLICK) { menu = M_RCLICK; menu_n = 8; menu_cur = menu_slots_save ? 2 : 1; menu_draw(); }
+        if (menu == M_SLOTS && menu_ret == M_RCLICK) { menu = M_RCLICK; menu_n = sys_cleared ? 10 : 8; menu_cur = menu_slots_save ? 2 : 1; menu_draw(); }
         else if (menu == M_SLOTS && menu_ret == M_TOP) { menu = M_TOP; menu_n = 6; menu_cur = 0; menu_draw(); }
         else if (menu == M_TITLE) { menu = M_SLOTS; menu_n = 5; menu_cur = game_slot; menu_draw(); }
-        else if (menu == M_CONFIRM || menu == M_NOTE) { menu = M_TOP; menu_n = 6; menu_cur = 0; menu_draw(); }
-        else if (menu != M_TOP) menu_close();
+        else if (menu == M_CONFIRM) {
+            if (confirm_what == 1) { menu = M_TOP; menu_n = 6; menu_cur = 1; menu_draw(); }
+            else if (confirm_what == 6) { menu = M_ALB_VMENU; menu_n = 6; menu_cur = 4; menu_draw(); }
+            else { menu = M_RCLICK; menu_n = sys_cleared ? 10 : 8; menu_cur = 0; menu_draw(); }
+        } else if (menu == M_NOTE) {
+            note_alb_cnt = 0;
+            menu = note_ret;
+            menu_n = menu == M_TOP ? 6 : menu == M_ALB_MAIN ? 6 : menu == M_ALB_VMENU ? 6 : (sys_cleared ? 10 : 8);
+            menu_cur = 0; menu_draw();
+        } else if (menu == M_ALB_MAIN) {
+            menu = M_NONE; memset(textl, 0, sizeof textl);
+            mus_do(MUS_FADE_STOP, 0, 0); mus_cur = 0xFF; mus_state = 0;
+            title_return();
+        } else if (menu == M_ALB_VMENU) {
+            menu = M_NONE; memset(textl, 0, sizeof textl);
+            enqueue(ST_ANIM, D_NORMAL, 300, 0, 0);
+        } else if (menu == M_ALB_INFO) {
+            alb_idx = alb_info_orig; menu = M_ALB_VMENU; menu_n = 6; menu_cur = 2; menu_draw();
+        } else if (menu == M_ALB_SORT || menu == M_ALB_INIT || menu == M_ALB_RATE) {
+            menu = M_ALB_MAIN; menu_n = 6; menu_cur = 0; menu_draw();
+        } else if (menu == M_ALB_SORT_Q) {
+            menu = M_ALB_SORT; menu_n = 3; menu_cur = alb_sort_mode; menu_draw();
+        } else if (menu == M_ALB_DATE) {
+            menu = alb_from_viewer ? M_ALB_VMENU : M_ALB_MAIN; menu_n = 6; menu_cur = 3; menu_draw();
+        } else if (menu == M_MUSIC) {
+            menu = M_NONE; memset(textl, 0, sizeof textl);
+            mus_do(MUS_STOP, 0, 0); mus_cur = 0xFF; mus_state = 0;
+            title_return();
+        } else if (menu == M_AFFECTION) {
+            menu = M_RCLICK; menu_n = sys_cleared ? 10 : 8; menu_cur = 9; menu_draw();
+        } else if (menu != M_TOP) menu_close();
         return 1;
     }
     if (act != 1) return 1;
     if (menu == M_RCLICK) {
         switch (menu_cur) {
-        case 0: menu = M_HIDE; memset(textl, 0, sizeof textl); break;        /* 文字を消す */
+        case 0: menu = M_HIDE; memset(textl, 0, sizeof textl); enqueue(ST_ANIM, D_NORMAL, 300, 0, 0); break;
         case 1: case 2: menu_slots_save = menu_cur == 2; menu_ret = M_RCLICK; menu = M_SLOTS; menu_n = 5; menu_cur = 0; menu_draw(); break;
+        case 3: if (hist_cnt >= 2) { menu = M_NONE; memset(textl, 0, sizeof textl); backlog_open(); } break;
+        case 4: names_from_rclick = 1; menu = M_NONE; memset(textl, 0, sizeof textl); names_start(); break;
         case 5: font_cycle(); menu_close(); break;
-        case 7: menu_close(); mus_do(MUS_FADE_STOP, 0, 0); mus_cur = 0xFF; mus_state = 0; title_return(); break;   /* ゲーム終了 */
+        case 6:
+            if (alb_count >= 256) {
+                note_msg = 0x4292F0; note_x = 192; note_y = 160; note_alb_cnt = 0; note_ret = M_RCLICK;
+                menu = M_NOTE; menu_n = 1; menu_cur = 0; menu_draw();
+            } else {
+                confirm_q = 0x4292B0; confirm_what = 5; menu = M_CONFIRM; menu_n = 2; menu_cur = 1; menu_draw();
+            }
+            break;
+        case 7: confirm_q = 0x429280; confirm_what = 4; menu = M_CONFIRM; menu_n = 2; menu_cur = 1; menu_draw(); break;
+        case 8: if (have_prev) { confirm_q = 0x429260; confirm_what = 7; menu = M_CONFIRM; menu_n = 2; menu_cur = 1; menu_draw(); } break;
+        case 9: menu = M_AFFECTION; menu_n = 1; menu_cur = 0; menu_draw(); break;
         default: break;
         }
     } else if (menu == M_SLOTS) {
         int k = menu_cur;
-        if (menu_slots_save) { game_save(k); menu_draw(); }
-        else if (menu_ret == M_TOP) {                  /* 0x406490: the slot this game will use */
+        if (menu_slots_save) {
+            pending_slot = k; confirm_q = 0x429250; confirm_what = 3;
+            menu = M_CONFIRM; menu_n = 2; menu_cur = 1; menu_draw();
+        } else if (menu_ret == M_TOP) {                /* 0x406490: the slot this game will use */
             uint8_t d[9028];
             game_slot = k;
-            if (sav_read(k, d) && !d[0x1BA]) { menu = M_TITLE; menu_n = 2; menu_cur = 0; menu_draw(); }
-            else new_game();
+            if (sav_read(k, d) && !d[0x1BA]) {
+                uint8_t s[9028];
+                int omake = (d[0x170] == 0xFF && (d[0x171] & 3) == 3);
+                if (sav_read_raw(99, s) && (d[0x170] | s[0x170]) == 0xFF && ((d[0x171] | s[0x171]) & 3) == 3) omake = 1;
+                menu = M_TITLE; menu_n = omake ? 3 : 2; menu_cur = 0; menu_draw();
+            } else new_game();
         } else {
             uint8_t d[9028];
-            if (sav_read(k, d) && !d[0x1BA]) { menu = M_NONE; memset(textl, 0, sizeof textl); memset(textl_save, 0, sizeof textl_save); game_load(k); }
+            if (sav_read(k, d) && !d[0x1BA]) {
+                pending_slot = k; confirm_q = 0x429240; confirm_what = 2;
+                menu = M_CONFIRM; menu_n = 2; menu_cur = 1; menu_draw();
+            }
         }
-    } else if (menu == M_TITLE) {                      /* 続きから / 初めから for the chosen slot */
+    } else if (menu == M_TITLE) {                      /* 続きから / 初めから / おまけ */
         menu = M_NONE; memset(textl, 0, sizeof textl); memset(textl_save, 0, sizeof textl_save);
-        if (menu_cur == 0) game_load(game_slot); else new_game();
+        if (menu_cur == 0) game_load(game_slot);
+        else if (menu_cur == 1) new_game();
+        else start_omake();
     } else if (menu == M_CONFIRM) {
-        if (menu_cur == 0 && confirm_what == 1) {      /* 0x406A40: every slot and the system file back to new */
-            /* 0x40FCB0 takes the current state into the save buffer (0x436F90), then the
-             * variables (0x120, 208 bytes) and flags (0x1FE, 128) are cleared, 0x1AF and
-             * 0x1BA ("no data") set to 1 and the default names put at 0xB4 */
+        if (menu_cur == 0 && confirm_what == 1) {      /* 0x406A40: clear all bookmarks */
             static uint8_t tpl[9028];
             if (gs_have) memcpy(tpl, gs_snap, sizeof tpl); else memset(tpl, 0, sizeof tpl);
-            memset(tpl + 0x120, 0, 208); memset(tpl + 0x1FE, 0, 128);
+            memset(tpl + 0x120, 0, 208); memset(tpl + 0x1FE, 0, 512);
             tpl[0x1AF] = 1; tpl[0x1BA] = 1;
             for (int k = 0; k < 5; k++) {
                 const uint8_t *pp = exe_ptr(0x42ACF8 + k * 4);
@@ -1828,34 +2664,126 @@ static int menu_key(int act) {                         /* act: 1 A, 2 up, 3 down
                 for (int j = 0; j < 6 && dn; j++) { int v = dn[j * 2] << 8 | dn[j * 2 + 1]; put16(tpl + 0xB4 + (k * 6 + j) * 2, v == 258 ? 0xFFFF : v); }
             }
             static const int SLOT[6] = {0, 1, 2, 3, 4, 99};
-            for (int k = 0; k < 6; k++) {
-                uint8_t d[9028]; memcpy(d, tpl, sizeof d);
-                time_t tt = time(NULL); struct tm *tm = localtime(&tt);
-                put16(d + 0x1B2, tm->tm_year + 1900);
-                d[0x1B4] = (uint8_t)(tm->tm_mon + 1); d[0x1B5] = (uint8_t)tm->tm_mday;
-                d[0x1B6] = (uint8_t)tm->tm_hour; d[0x1B7] = (uint8_t)tm->tm_min; d[0x1B8] = (uint8_t)tm->tm_sec;
-                sav_encode(d);
-                char path[1100]; snprintf(path, sizeof path, "%s/LVNS3_%02d.SAV", save_dir, SLOT[k]);
-                FILE *f = fopen(path, "wb"); if (f) { fwrite(d, 1, 9028, f); fclose(f); }
-            }
-            for (int k = 0; k < 5; k++) {              /* 0x41FC10: the default names */
+            for (int k = 0; k < 6; k++) { uint8_t d[9028]; memcpy(d, tpl, sizeof d); sav_write_raw(SLOT[k], d); }
+            for (int k = 0; k < 5; k++) {
                 const uint8_t *pp = exe_ptr(0x42ACF8 + k * 4);
                 const uint8_t *dn = pp ? exe_ptr((uint32_t)(pp[0] | pp[1] << 8 | pp[2] << 16 | (uint32_t)pp[3] << 24)) : NULL;
                 for (int j = 0; j < 6 && dn; j++) { int v = dn[j * 2] << 8 | dn[j * 2 + 1]; names[k * 6 + j] = v == 258 ? 0xFFFF : (uint16_t)v; }
             }
-            game_slot = 0;
-            note_msg = 0x4294A0; note_x = 216; note_y = 300;
+            game_slot = 0; clear_count = 0;
+            note_msg = 0x4294A0; note_x = 216; note_y = 300; note_alb_cnt = 0; note_ret = M_TOP;
             menu = M_NOTE; menu_n = 1; menu_cur = 0; menu_draw();
-        } else { menu = M_TOP; menu_n = 6; menu_cur = 0; menu_draw(); }
+        } else if (menu_cur == 0 && confirm_what == 2) {   /* load slot */
+            game_slot = pending_slot;
+            menu = M_NONE; memset(textl, 0, sizeof textl); memset(textl_save, 0, sizeof textl_save);
+            game_load(pending_slot);
+        } else if (menu_cur == 0 && confirm_what == 3) {   /* save slot */
+            game_slot = pending_slot; game_save(pending_slot);
+            note_msg = 0x429298; note_x = 216; note_y = 160; note_alb_cnt = 0; note_ret = M_RCLICK;
+            menu = M_NOTE; menu_n = 1; menu_cur = 0; menu_draw();
+        } else if (menu_cur == 0 && confirm_what == 4) {   /* quit to title */
+            in_game = 0; skip_mode = 0; can_skip = 0;
+            menu_close(); mus_do(MUS_FADE_STOP, 0, 0); mus_cur = 0xFF; mus_state = 0; title_return();
+        } else if (menu_cur == 0 && confirm_what == 5) {   /* add to album */
+            if (alb_add(1)) {
+                alb_save();
+                note_msg = 0x4292D0; note_x = 192; note_y = 160; note_alb_cnt = 1; note_ret = M_RCLICK;
+            } else {
+                note_msg = 0x429350; note_x = 192; note_y = 160; note_alb_cnt = 0; note_ret = M_RCLICK;
+            }
+            menu = M_NOTE; menu_n = 1; menu_cur = 0; menu_draw();
+        } else if (menu_cur == 0 && confirm_what == 6) {   /* delete album photo */
+            if (alb_idx >= 0 && alb_idx < alb_count) {
+                for (int i = alb_idx; i < alb_count - 1; i++) memcpy(alb_entry(i), alb_entry(i + 1), 32);
+                alb_count--; alb_save();
+                if (alb_idx >= alb_count && alb_count > 0) alb_idx = alb_count - 1;
+            }
+            note_msg = 0x4296B0; note_x = 192; note_y = 200; note_alb_cnt = 0;
+            note_ret = alb_count > 0 ? M_ALB_VMENU : M_ALB_MAIN;
+            menu = M_NOTE; menu_n = 1; menu_cur = 0; menu_draw();
+        } else if (menu_cur == 0 && confirm_what == 7) {   /* return to previous choice */
+            menu = M_NONE; memset(textl, 0, sizeof textl); memset(textl_save, 0, sizeof textl_save);
+            game_load_prev();
+        } else {
+            if (confirm_what == 1) { menu = M_TOP; menu_n = 6; menu_cur = 1; menu_draw(); }
+            else if (confirm_what == 6) { menu = M_ALB_VMENU; menu_n = 6; menu_cur = 4; menu_draw(); }
+            else { menu = M_RCLICK; menu_n = sys_cleared ? 10 : 8; menu_cur = 0; menu_draw(); }
+        }
     } else if (menu == M_NOTE) {
-        menu = M_TOP; menu_n = 6; menu_cur = 0; menu_draw();
+        note_alb_cnt = 0;
+        if (note_ret == M_ALB_VMENU) { alb_show_cur(); }
+        else if (note_ret == M_ALB_MAIN && state == S_ALB_VIEW) { alb_open(); }
+        else {
+            menu = note_ret;
+            menu_n = menu == M_TOP ? 6 : menu == M_ALB_MAIN ? 6 : (sys_cleared ? 10 : 8);
+            menu_cur = 0; menu_draw();
+        }
     } else if (menu == M_TOP) {                        /* 0x40DD80 */
         switch (menu_cur) {
         case 0: menu_slots_save = 0; menu_ret = M_TOP; menu = M_SLOTS; menu_n = 5; menu_cur = game_slot; menu_draw(); break;
         case 1: confirm_q = 0x429478; confirm_what = 1; menu = M_CONFIRM; menu_n = 2; menu_cur = 1; menu_draw(); break;
+        case 2: alb_open(); break;
         case 3: font_cycle(); menu_draw(); break;     /* 0x4148F0 */
         case 4: quit_req = 1; break;
-        default: break;                                /* 1 0x406A40, 2 0x410A90, 5 0x406C70: not done yet */
+        case 5: music_open(); break;
+        }
+    } else if (menu == M_ALB_MAIN) {                   /* 0x410A90 */
+        switch (menu_cur) {
+        case 0: if (alb_count > 0) { alb_idx = 0; alb_show_cur(); } break;
+        case 1: menu = M_ALB_SORT; menu_n = 3; menu_cur = 0; menu_draw(); break;
+        case 2: menu = M_ALB_INIT; menu_n = 2; menu_cur = 1; menu_draw(); break;
+        case 3: alb_from_viewer = 0; menu = M_ALB_DATE; menu_n = 2; menu_cur = alb_date_hide ? 1 : 0; menu_draw(); break;
+        case 4: menu = M_ALB_RATE; menu_n = 1; menu_cur = 0; menu_draw(); break;
+        case 5: menu = M_NONE; memset(textl, 0, sizeof textl); mus_do(MUS_FADE_STOP, 0, 0); mus_cur = 0xFF; mus_state = 0; title_return(); break;
+        }
+    } else if (menu == M_ALB_VMENU) {                  /* 0x4114F0 viewer menu */
+        switch (menu_cur) {
+        case 0: if (alb_idx > 0) { alb_idx--; alb_show_cur(); } break;
+        case 1: if (alb_idx < alb_count - 1) { alb_idx++; alb_show_cur(); } break;
+        case 2: alb_info_orig = alb_info_idx = alb_idx; menu = M_ALB_INFO; menu_n = 5; menu_cur = 2; menu_draw(); break;
+        case 3: alb_from_viewer = 1; menu = M_ALB_DATE; menu_n = 2; menu_cur = alb_date_hide ? 1 : 0; menu_draw(); break;
+        case 4: if (alb_count > 0) { confirm_q = 0x429690; confirm_what = 6; menu = M_CONFIRM; menu_n = 2; menu_cur = 1; menu_draw(); } break;
+        case 5: alb_open(); break;
+        }
+    } else if (menu == M_ALB_INFO) {                   /* 0x4117D0 */
+        switch (menu_cur) {
+        case 0: alb_info_idx = alb_info_idx > 10 ? alb_info_idx - 10 : 0; menu_draw(); break;
+        case 1: if (alb_info_idx > 0) alb_info_idx--; menu_draw(); break;
+        case 2: alb_idx = alb_info_idx; alb_show_cur(); break;
+        case 3: if (alb_info_idx < alb_count - 1) alb_info_idx++; menu_draw(); break;
+        case 4: alb_info_idx = alb_info_idx + 10 < alb_count - 1 ? alb_info_idx + 10 : alb_count - 1; menu_draw(); break;
+        }
+    } else if (menu == M_ALB_SORT) {
+        alb_sort_mode = menu_cur; menu = M_ALB_SORT_Q; menu_n = 2; menu_cur = 0; menu_draw();
+    } else if (menu == M_ALB_SORT_Q) {
+        alb_sort_exec(alb_sort_mode, menu_cur == 0);
+        note_msg = 0x4296D0; note_x = 200; note_y = 200; note_alb_cnt = 0; note_ret = M_ALB_MAIN;
+        menu = M_NOTE; menu_n = 1; menu_cur = 0; menu_draw();
+    } else if (menu == M_ALB_INIT) {
+        if (menu_cur == 0) {
+            alb_count = 0; alb_date_hide = 0; alb_save();
+            note_msg = 0x429330; note_x = 184; note_y = 180; note_alb_cnt = 0; note_ret = M_ALB_MAIN;
+            menu = M_NOTE; menu_n = 1; menu_cur = 0; menu_draw();
+        } else { menu = M_ALB_MAIN; menu_n = 6; menu_cur = 2; menu_draw(); }
+    } else if (menu == M_ALB_DATE) {
+        alb_date_hide = menu_cur; alb_save();
+        if (alb_from_viewer) { alb_show_cur(); }
+        else { menu = M_ALB_MAIN; menu_n = 6; menu_cur = 3; menu_draw(); }
+    } else if (menu == M_ALB_RATE) {
+        menu = M_ALB_MAIN; menu_n = 6; menu_cur = 4; menu_draw();
+    } else if (menu == M_AFFECTION) {
+        menu = M_RCLICK; menu_n = sys_cleared ? 10 : 8; menu_cur = 9; menu_draw();
+    } else if (menu == M_MUSIC) {
+        const uint8_t *ord = exe_ptr(0x428518);
+        switch (menu_cur) {
+        case 0: music_sel_idx = (music_sel_idx + 33) % 34; menu_draw(); break;
+        case 1:
+            music_play_idx = music_sel_idx; menu_draw();
+            mus_do(MUS_STOP, 0, 0); mus_cur = 0xFF; mus_state = 0;
+            mus_play(ord ? ord[music_sel_idx] : music_sel_idx, 1);
+            break;
+        case 2: mus_do(MUS_FADE_STOP, 0, 0); mus_cur = 0xFF; mus_state = 0; break;
+        case 3: music_sel_idx = (music_sel_idx + 1) % 34; menu_draw(); break;
         }
     }
     return 1;
@@ -2385,6 +3313,16 @@ static void names_finish(int store) {
             names[24 + j] = v == 258 ? 0xFFFF : (uint16_t)v;
         }
     }
+    if (names_from_rclick) {                           /* 0x415110 case 4: return to right-click menu */
+        names_from_rclick = 0;
+        if (store) {
+            for (int i = 0; i < 30; i++) put16(gs_snap + 0xB4 + i * 2, names[i]);
+            sys_save_merge();
+        }
+        state = menu_state_save;
+        menu = M_RCLICK; menu_n = sys_cleared ? 10 : 8; menu_cur = 4; menu_draw();
+        return;
+    }
     memset(textl, 0, sizeof textl);
     state = S_OPENING; op_waiting = 0;                 /* the rest of 0x406490: out, then the script */
     qh = qt = 0; q_started = 0;
@@ -2394,8 +3332,324 @@ static void names_finish(int store) {
     enqueue(ST_ACT, ACT_NEWGAME, 0, 1, 0);
 }
 
+/* ---------------- Scenario Recollection / Backlog (0x40E170, 0x413E00) ---------------- */
+static void backlog_draw(void) {
+    memset(textl, 0, sizeof textl);
+    int scn_id = hist_scn[backlog_idx], msg_id = hist_msg[backlog_idx];
+    if (backlog_scn_id != scn_id) {
+        scn_free(&backlog_scn);
+        if (h_load_script(NULL, scn_id, &backlog_scn) == 0) backlog_scn_id = scn_id;
+        else backlog_scn_id = -1;
+    }
+    if (backlog_scn_id == scn_id && backlog_scn.nblocks >= 2 && msg_id < backlog_scn.block[1].nentries) {
+        TextState t = ts;
+        text_begin(&t, backlog_scn.block[1].entry[msg_id], backlog_scn.block[1].entry_len[msg_id]);
+        t.x = t.margin = TEXT_X; t.y = TEXT_Y; t.wrapped = 0;
+        t.glyph = glyph_cb; t.ctrl = NULL; t.colour = 0xE5; t.shadow = 0xE4; t.names = names;
+        while (t.p < t.end) {
+            int r = text_run(&t, 0);
+            if (r == TEXT_END) break;
+        }
+    }
+    int up_c = backlog_idx == 0 ? 0xE4 : (backlog_hover == 0 ? 0xE5 : 0xE6);
+    int dn_c = backlog_idx >= hist_cnt - 2 ? 0xE4 : (backlog_hover == 1 ? 0xE5 : 0xE6);
+    glyph_cb(NULL, 250, 608, 4, up_c, 0xE4);           /* glyph 251 (1-based) */
+    glyph_cb(NULL, 251, 608, 452, dn_c, 0xE4);         /* glyph 252 (1-based) */
+}
+static void backlog_open(void) {
+    if (hist_cnt < 2) return;
+    backlog_idx = hist_cnt - 2;
+    backlog_hover = 0;
+    state = S_BACKLOG;
+    backlog_draw();
+}
+static void backlog_close(void) {
+    scn_free(&backlog_scn); backlog_scn_id = -1;
+    state = menu_state_save;
+    menu = M_RCLICK; menu_n = sys_cleared ? 10 : 8; menu_cur = 3; menu_draw();
+}
+static void backlog_move(int d) {
+    int n = backlog_idx + d;
+    if (n < 0) n = 0;
+    if (n > hist_cnt - 2) n = hist_cnt - 2;
+    if (n != backlog_idx) { backlog_idx = n; backlog_draw(); }
+}
+static void backlog_mouse(int x, int y) {
+    (void)x;
+    int h = y < H / 2 ? 0 : 1;
+    if (h != backlog_hover) { backlog_hover = h; backlog_draw(); }
+}
+
+/* ---------------- Endings & Staff Rolls (0x41E4F0 & 0x41F160) ----------------
+ * Staff roll 0 (0x41E4F0): CG V93 (or current CG) shrinks from 640x480 to 448x336
+ * at (0,0) over white, then 14 pages of credits (0x42A528) fade from white to
+ * pink (255,10,127) with shadow (255,194,229) over 13 backgrounds (0x42AA98),
+ * ending with leaf.lf2 + petals. Clicking skips it.
+ * Staff roll 1 (0x41F160): V98 shrinks to 448x336 over white, 14 timed lyrics
+ * (0x42A898 / 0x42AAA8) appear at y=420 while cycling the same 13 backgrounds,
+ * ending with leaf.lf2 + final lyric. */
+static int staff_type, staff_phase, staff_page, staff_lyric, staff_waiting_click;
+static uint32_t staff_t0, staff_phase_t0;
+static const uint8_t *staff_ptr;
+static uint32_t staff_src[W * H];                      /* full-res image being shrunk */
+static uint32_t staff_lyric_strip[W * 32];             /* saved y=420..451 for roll 1 */
+
+static uint32_t staff_u32(uint32_t va) {
+    const uint8_t *p = exe_ptr(va);
+    return p ? (p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24) : 0;
+}
+
+static void staff_shrink_blit(uint32_t *dst, const uint32_t *src, int w, int h) {   /* 0x41EE10 */
+    fill(dst, rgb(255, 255, 255));
+    if (w <= 0 || h <= 0) return;
+    for (int y = 0; y < h && y < H; y++) {
+        int sy = y * H / h;
+        for (int x = 0; x < w && x < W; x++) {
+            int sx = x * W / w;
+            dst[y * W + x] = src[sy * W + sx];
+        }
+    }
+}
+
+static void staff_set_credit_fade(int p256) {          /* 0 = white, 256 = full pink */
+    int r1 = 255, g1 = 255 - 245 * p256 / 256, b1 = 255 - 128 * p256 / 256;
+    int r0 = 255, g0 = 255 - 61 * p256 / 256, b0 = 255 - 26 * p256 / 256;
+    text_pal[0xE9 - 0xE4] = rgb(r0, g0, b0);           /* 233 = shadow */
+    text_pal[0xEA - 0xE4] = rgb(r1, g1, b1);           /* 234 = foreground */
+}
+
+static void staff_draw_page1(const uint8_t *p) {       /* redraw current page of 0x42A528 into textl */
+    memset(textl, 0, sizeof textl);
+    if (!p) return;
+    while (*p != 0xAF) {
+        TextState t = ts;
+        text_begin(&t, p, 512);
+        t.x = t.margin = 0; t.y = 0; t.wrapped = 0; t.ctrl = NULL;
+        t.colour = 0xEA; t.shadow = 0xE9; t.names = names; t.glyph = glyph_cb;
+        while (t.p < t.end && text_run(&t, 1) != TEXT_END) {}
+        p = t.p;
+    }
+}
+
+static const uint8_t *staff_next_page1(const uint8_t *p) {
+    if (!p) return NULL;
+    while (*p != 0xAF) { while (*p != 0xAF) p++; p++; }
+    return p + 1;
+}
+
+static void staff_draw_lyric(int idx) {                /* 0x41F770: draw lyric idx at y=420 */
+    const uint8_t *p = exe_ptr(0x42A898);
+    if (!p) return;
+    for (int i = 0; i < idx; i++) { while (*p != 0xAF) p++; p++; }
+    if (*p == 0xAF) return;
+    for (int y = 420; y < 450; y++) memset(textl + y * W, 0, W * 4);
+    TextState t = ts;
+    text_begin(&t, p, 512);
+    t.x = t.margin = 0; t.y = 420; t.wrapped = 0; t.ctrl = NULL;
+    t.colour = 0xEA; t.shadow = 0xE9; t.names = names; t.glyph = glyph_cb;
+    while (t.p < t.end && text_run(&t, 1) != TEXT_END) {}
+    memcpy(staff_lyric_strip, textl + 420 * W, sizeof staff_lyric_strip);
+}
+
+static void staff_load_leaf(void) {
+    fill(back, rgb(255, 255, 255));
+    LF2Image img;
+    if (load_lf2("leaf.lf2", &img) == 0) {
+        img.trans = 0;
+        blit(back, &img, img.x, img.y, (const uint8_t (*)[3])img.pal);
+        lf2_free(&img);
+    }
+    memcpy(screen, back, sizeof screen);
+}
+
+static void staff_load_bg(int idx) {
+    const uint8_t *bgs = exe_ptr(0x42AA98);
+    int bg = bgs ? bgs[idx] : 31;
+    int prev_ig = in_game; in_game = 0;
+    h_bg(bg);
+    in_game = prev_ig;
+    memcpy(staff_src, back, sizeof staff_src);
+    staff_shrink_blit(back, staff_src, 448, 336);
+    memcpy(screen, back, sizeof screen);
+}
+
+static void staff_finish(void) {
+    staff_active = 0; staff_waiting_click = 0;
+    weather_set(0);
+    pal_text_reset();
+    memset(textl, 0, sizeof textl);
+    fill(clean, rgb(0, 0, 0)); fill(back, rgb(0, 0, 0)); fill(screen, rgb(0, 0, 0));
+    disp = disp_from = D_BLACK; anim_dur = 0;
+    mus_do(MUS_FADE_STOP, 0, 0); mus_cur = 0xFF; mus_state = 0;
+    state = S_END;
+    if (in_game) run_vm(now_ms);
+}
+
+static void staff_act(int a, int b) { (void)a; (void)b; }
+
+static void staff_start(int type) {                    /* 0x41E4F0 (type==0) / 0x41F160 (type!=0) */
+    staff_active = 1; staff_type = type; staff_phase = 0;
+    staff_page = 0; staff_lyric = 0; staff_waiting_click = 0;
+    skip_mode = 0; can_skip = 0; have_prev = 0;
+    qh = qt = 0; q_started = 0;
+    memset(textl, 0, sizeof textl);
+    memset(staff_lyric_strip, 0, sizeof staff_lyric_strip);
+    if (disp == D_DIM) { disp_from = D_DIM; disp = D_NORMAL; anim_start = now_ms; anim_dur = 300; }
+    mus_do(MUS_FADE_STOP, 0, 0); mus_cur = 0xFF; mus_state = 0;
+    mus_play(31, 0);                                   /* ending song */
+    if (shown_v == 0xFF || shown_v == 0) {
+        int prev_ig = in_game; in_game = 0;
+        h_cg('V', type == 0 ? 147 : 152);              /* V93 or V98 */
+        in_game = prev_ig;
+        memcpy(screen, back, sizeof screen);
+        disp_from = D_BLACK; disp = D_NORMAL; anim_start = now_ms; anim_dur = 800;
+    }
+    memcpy(staff_src, back, sizeof staff_src);
+    text_pal[0xE8 - 0xE4] = rgb(255, 255, 255);
+    if (type == 0) staff_set_credit_fade(0);
+    else staff_set_credit_fade(256);
+    staff_ptr = exe_ptr(0x42A528);
+    staff_t0 = now_ms;
+    staff_phase_t0 = now_ms;
+    state = S_STAFF;
+}
+
+static void staff_click(void) {
+    if (!staff_active) return;
+    if (staff_waiting_click) { staff_finish(); return; }
+    if (staff_type == 0 && staff_phase >= 2) staff_finish();   /* 0x41E470 skips roll 0 */
+}
+
+static void staff_update(uint32_t now) {
+    if (!staff_active) return;
+    uint32_t el = now - staff_t0;
+    /* Phase 0: wait until t = 5000 ms (g_42aae0) */
+    if (staff_phase == 0) {
+        if (el >= staff_u32(0x42AAE0)) { staff_phase = 1; staff_phase_t0 = now; }
+        return;
+    }
+    /* Phase 1: shrink 100% -> 70% over 2000 ms */
+    if (staff_phase == 1) {
+        uint32_t se = now - staff_phase_t0;
+        int sc = se >= 2000 ? 700 : 1000 - (int)(se * 300 / 2000);
+        staff_shrink_blit(screen, staff_src, sc * W / 1000, sc * H / 1000);
+        if (sc <= 700) {
+            memcpy(back, screen, sizeof back);
+            staff_phase = 2; staff_phase_t0 = now;
+        }
+        return;
+    }
+    if (staff_type == 0) {
+        /* 14 pages: 0..12 have bg transitions, page 13 is final before leaf.lf2 */
+        uint32_t t_in = staff_u32(0x42AAE4 + staff_page * 12);
+        uint32_t t_w  = staff_u32(0x42AAE4 + staff_page * 12 + 4);
+        uint32_t t_bk = staff_u32(0x42AAE4 + staff_page * 12 + 8);
+        if (staff_phase == 2) {                        /* wait for credit fade-in time */
+            if (el >= t_in) {
+                staff_set_credit_fade(0);
+                staff_draw_page1(staff_ptr);
+                staff_phase = 3; staff_phase_t0 = now;
+            }
+        } else if (staff_phase == 3) {                 /* 800 ms fade text white -> pink */
+            uint32_t fe = now - staff_phase_t0;
+            int p = fe >= 800 ? 256 : (int)(fe * 256 / 800);
+            staff_set_credit_fade(p);
+            staff_draw_page1(staff_ptr);
+            if (fe >= 800) staff_phase = 4;
+        } else if (staff_phase == 4) {                 /* hold until fade-to-white or leaf */
+            if (staff_page >= 13) {
+                if (el >= staff_u32(0x42AB84)) {
+                    disp_from = D_NORMAL; disp = D_WHITE; anim_start = now; anim_dur = 1600;
+                    staff_phase = 6; staff_phase_t0 = now;
+                }
+            } else if (el >= t_w) {
+                disp_from = D_NORMAL; disp = D_WHITE; anim_start = now; anim_dur = 800;
+                staff_phase = 5; staff_phase_t0 = now;
+            }
+        } else if (staff_phase == 5) {                 /* fade to white -> swap bg -> wait t_bk -> fade from white */
+            if (now - staff_phase_t0 >= 800) {
+                if (anim_dur == 800) {
+                    anim_dur = 0; disp_from = disp = D_WHITE;
+                    memset(textl, 0, sizeof textl);
+                    staff_load_bg(staff_page);
+                    staff_ptr = staff_next_page1(staff_ptr);
+                }
+                if (el >= t_bk) {
+                    disp_from = D_WHITE; disp = D_NORMAL; anim_start = now; anim_dur = 1600;
+                    staff_page++; staff_phase = 2;
+                }
+            }
+        } else if (staff_phase == 6) {                 /* finale: leaf.lf2 + petals */
+            if (now - staff_phase_t0 >= 1600) {
+                if (anim_dur == 1600) {
+                    anim_dur = 0; disp_from = disp = D_WHITE;
+                    memset(textl, 0, sizeof textl);
+                    staff_load_leaf();
+                    weather_set(4);
+                }
+                if (el >= staff_u32(0x42AB88)) {
+                    disp_from = D_WHITE; disp = D_NORMAL; anim_start = now; anim_dur = 1600;
+                    staff_phase = 7; staff_phase_t0 = now;
+                }
+            }
+        } else if (staff_phase == 7) {
+            if (now - staff_phase_t0 >= 1600) { anim_dur = 0; disp_from = disp = D_NORMAL; staff_waiting_click = 1; }
+        }
+    } else {
+        /* Staff roll 1 (0x41F160): lyrics timed by 0x42AAA8[0..13], backgrounds by 0x42AAE8 */
+        if (staff_lyric < 14 && el >= staff_u32(0x42AAA8 + staff_lyric * 4)) {
+            staff_draw_lyric(staff_lyric++);
+        }
+        if (staff_phase == 2) {
+            uint32_t t_w = staff_u32(0x42AAE8 + staff_page * 12);
+            if (staff_page >= 13) {
+                if (el >= staff_u32(0x42AB84)) {
+                    disp_from = D_NORMAL; disp = D_WHITE; anim_start = now; anim_dur = 1600;
+                    staff_phase = 6; staff_phase_t0 = now;
+                }
+            } else if (el >= t_w) {
+                disp_from = D_NORMAL; disp = D_WHITE; anim_start = now; anim_dur = 800;
+                staff_phase = 5; staff_phase_t0 = now;
+            }
+        } else if (staff_phase == 5) {
+            uint32_t t_bk = staff_u32(0x42AAE8 + staff_page * 12 + 4);
+            if (now - staff_phase_t0 >= 800) {
+                if (anim_dur == 800) {
+                    anim_dur = 0; disp_from = disp = D_WHITE;
+                    staff_load_bg(staff_page);
+                    weather_set(4);
+                    memcpy(textl + 420 * W, staff_lyric_strip, sizeof staff_lyric_strip);
+                }
+                if (el >= t_bk) {
+                    disp_from = D_WHITE; disp = D_NORMAL; anim_start = now; anim_dur = 1600;
+                    staff_page++; staff_phase = 2;
+                }
+            }
+        } else if (staff_phase == 6) {
+            if (now - staff_phase_t0 >= 1600) {
+                if (anim_dur == 1600) {
+                    anim_dur = 0; disp_from = disp = D_WHITE;
+                    staff_load_leaf();
+                    weather_set(4);
+                    memcpy(textl + 420 * W, staff_lyric_strip, sizeof staff_lyric_strip);
+                }
+                if (el >= staff_u32(0x42AB88)) {
+                    disp_from = D_WHITE; disp = D_NORMAL; anim_start = now; anim_dur = 1600;
+                    staff_phase = 7; staff_phase_t0 = now;
+                }
+            }
+        } else if (staff_phase == 7) {
+            if (now - staff_phase_t0 >= 1600) {
+                anim_dur = 0; disp_from = disp = D_NORMAL;
+                if (staff_lyric >= 14) staff_waiting_click = 1;
+            }
+        }
+    }
+}
+
 /* 0x406490 for a new game: song 2 on background 11 with petals, dim, names */
 static void new_game(void) {
+    names_from_rclick = 0;
     qh = qt = 0; q_started = 0; menu = M_NONE; memset(textl, 0, sizeof textl);
     state = S_OPENING; op_waiting = 0;
     out_effect(0);
@@ -2424,14 +3678,20 @@ static void title_open(void) {                         /* after the click: dim (
     menu = M_NONE; menu_open(M_TOP);
 }
 
-static void start_game(void) {
-    weather = 0; qh = qt = 0;
+static void start_scn(int scn_id) {
+    weather = 0; qh = qt = 0; q_started = 0;
+    hist_cnt = 0; have_prev = 0; skip_mode = 0; can_skip = 0; prev_scn_id = -1;
     vm.host = (VmHost){ NULL, h_load_script, cmd, h_trace };
-    clear_slots();
-    fill(clean, rgb(0, 0, 0)); fill(back, rgb(0, 0, 0)); fill(screen, rgb(0, 0, 0));
-    if (vm_start(&vm, 0x0000, 1) != 0) { snprintf(status, sizeof status, "ERROR: %s", vm.error); state = S_END; return; }
+    clear_slots(); pal_cur[0] = pal_cur[1] = pal_old[0] = pal_old[1] = -1;
+    fill(clean, rgb(0, 0, 0)); fill(back, rgb(0, 0, 0)); fill(screen, rgb(0, 0, 0)); memset(textl, 0, sizeof textl);
+    memset(gs_flags, 0, sizeof gs_flags);
+    in_game = 1;
+    if (vm_start(&vm, scn_id, 1) != 0) { in_game = 0; snprintf(status, sizeof status, "ERROR: %s", vm.error); state = S_END; return; }
+    sys_load_merge();
     run_vm(SDL_GetTicks());
 }
+static void start_game(void) { start_scn(0x0000); }
+static void start_omake(void) { start_scn(0x0072); }   /* 0x406490: script 114 */
 
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : DATA_DIR;
@@ -2445,8 +3705,54 @@ int main(int argc, char **argv) {
             if (sl) *sl = 0; else snprintf(save_dir, sizeof save_dir, ".");
         }
     }
+    alb_load();
+    sys_check_cleared(NULL);
 
 #ifndef __SWITCH__
+    /* test mode: toheart-nx DIR --album SAVEDIR SUB OUT.bmp (SUB: main, view, info, rate, music, staff0, staff1, rclick, aff) */
+    if (argc > 5 && strcmp(argv[2], "--ui") == 0) {
+        vm.host = (VmHost){ NULL, h_load_script, cmd, h_trace };
+        snprintf(save_dir, sizeof save_dir, "%s", argv[3]);
+        alb_load();
+        const char *sub = argv[4];
+        now_ms = 1000;
+        if (strcmp(sub, "alb_main") == 0) {
+            h_bg(49); memcpy(screen, back, sizeof screen); disp = disp_from = D_DIM;
+            menu_open(M_ALB_MAIN);
+        } else if (strcmp(sub, "alb_view") == 0 || strcmp(sub, "alb_stamp") == 0) {
+            if (strcmp(sub, "alb_stamp") == 0) alb_date_hide = 0;
+            if (alb_count > 0) alb_render(alb_entry(0));
+            memcpy(screen, back, sizeof screen); disp = disp_from = D_NORMAL;
+        } else if (strcmp(sub, "backlog") == 0) {
+            h_bg(1); memcpy(screen, back, sizeof screen); disp = disp_from = D_DIM;
+            hist_cnt = 0; hist_add(1, 0); hist_add(1, 1); hist_add(1, 2);
+            backlog_open();
+        } else if (strcmp(sub, "alb_info") == 0) {
+            if (alb_count > 0) alb_render(alb_entry(0));
+            memcpy(screen, back, sizeof screen); disp = disp_from = D_DIM;
+            alb_info_idx = 0; menu_open(M_ALB_INFO);
+        } else if (strcmp(sub, "alb_rate") == 0) {
+            h_bg(49); memcpy(screen, back, sizeof screen); disp = disp_from = D_DIM;
+            menu_open(M_ALB_RATE);
+        } else if (strcmp(sub, "music") == 0) {
+            h_bg(11); memcpy(screen, back, sizeof screen); disp = disp_from = D_DIM;
+            weather_set(4); music_play_idx = 0; music_sel_idx = 3; menu_open(M_MUSIC);
+        } else if (strcmp(sub, "staff0") == 0 || strcmp(sub, "staff1") == 0) {
+            staff_start(strcmp(sub, "staff1") == 0 ? 1 : 0);
+            uint32_t tgt = argc > 6 ? 1000 + (uint32_t)atoi(argv[6]) : 15000;
+            while (now_ms < tgt) { now_ms += 20; steps_update(now_ms); staff_update(now_ms); }
+        } else if (strcmp(sub, "rclick") == 0 || strcmp(sub, "aff") == 0) {
+            h_bg(1); memcpy(screen, back, sizeof screen); disp = disp_from = D_DIM;
+            vm.var[0xAB] = 5; vm.var[0xAD] = 3; sys_cleared = 1; have_prev = 1;
+            for (int i = 0; i < 8; i++) vm.var[0x14 + i] = (uint8_t)(10 + i * 7);
+            menu_open(strcmp(sub, "aff") == 0 ? M_AFFECTION : M_RCLICK);
+        }
+        present();
+        SDL_Surface *s = SDL_CreateRGBSurfaceFrom(fb, W, H, 32, W * 4, 0xFF0000, 0xFF00, 0xFF, 0);
+        int r = SDL_SaveBMP(s, argv[5]);
+        SDL_FreeSurface(s);
+        return r;
+    }
     /* test mode: toheart-nx DIR --trans IN|OUT N MS OUT.bmp: effect N on background 1, MS ms in */
     if (argc > 6 && strcmp(argv[2], "--trans") == 0) {
         int out = strcmp(argv[3], "OUT") == 0, n = atoi(argv[4]);
@@ -2618,7 +3924,7 @@ int main(int argc, char **argv) {
         SDL_Event e;
         uint32_t now = SDL_GetTicks();
         while (SDL_PollEvent(&e)) {
-            enum { NONE, ADV, UP, DOWN, INFO, QUIT, MENU } act = NONE;
+            enum { NONE, ADV, UP, DOWN, LEFT, RIGHT, INFO, QUIT, MENU, SKIP_TOG, AUTOSKIP_TOG } act = NONE;
             {   /* held d-pad / stick for the name entry pointer */
                 int b = -1, down = 0;
 #ifdef __SWITCH__
@@ -2654,14 +3960,20 @@ int main(int argc, char **argv) {
                 case SDLK_RETURN: case SDLK_SPACE: case SDLK_z: act = ADV; break;
                 case SDLK_UP: act = UP; break;
                 case SDLK_DOWN: act = DOWN; break;
+                case SDLK_LEFT: act = LEFT; break;
+                case SDLK_RIGHT: act = RIGHT; break;
+                case SDLK_TAB: act = SKIP_TOG; break;
                 case SDLK_F1: act = INFO; break;
+                case SDLK_F2: act = AUTOSKIP_TOG; break;
                 case SDLK_x: case SDLK_BACKSPACE: act = MENU; break;
                 case SDLK_ESCAPE: act = QUIT; break;
                 }
                 break;
             case SDL_MOUSEMOTION:
                 ptr_pad = 0;
-                if (state == S_NAMES) names_mouse(e.motion.x, e.motion.y); else mouse_move(e.motion.x, e.motion.y);
+                if (state == S_NAMES) names_mouse(e.motion.x, e.motion.y);
+                else if (state == S_BACKLOG) backlog_mouse(e.motion.x, e.motion.y);
+                else mouse_move(e.motion.x, e.motion.y);
                 break;
             case SDL_MOUSEBUTTONDOWN:
                 if (e.button.button == SDL_BUTTON_LEFT) {
@@ -2678,7 +3990,11 @@ int main(int argc, char **argv) {
                 switch (e.jbutton.button) {
                 case 0: act = ADV; break;
                 case 1: case 2: act = MENU; break;
+                case 6: act = SKIP_TOG; break;
+                case 11: act = AUTOSKIP_TOG; break;
+                case 12: act = LEFT; break;
                 case 13: act = UP; break;
+                case 14: act = RIGHT; break;
                 case 15: act = DOWN; break;
                 case 3: act = INFO; break;
                 case 10: act = QUIT; break;
@@ -2689,7 +4005,11 @@ int main(int argc, char **argv) {
                 switch (e.cbutton.button) {
                 case SDL_CONTROLLER_BUTTON_A: act = ADV; break;
                 case SDL_CONTROLLER_BUTTON_B: case SDL_CONTROLLER_BUTTON_X: act = MENU; break;
+                case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: act = SKIP_TOG; break;
+                case SDL_CONTROLLER_BUTTON_BACK: act = AUTOSKIP_TOG; break;
+                case SDL_CONTROLLER_BUTTON_DPAD_LEFT: act = LEFT; break;
                 case SDL_CONTROLLER_BUTTON_DPAD_UP: act = UP; break;
+                case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: act = RIGHT; break;
                 case SDL_CONTROLLER_BUTTON_DPAD_DOWN: act = DOWN; break;
                 case SDL_CONTROLLER_BUTTON_Y: act = INFO; break;
                 case SDL_CONTROLLER_BUTTON_START: act = QUIT; break;
@@ -2701,7 +4021,27 @@ int main(int argc, char **argv) {
                 if (e.type == SDL_MOUSEBUTTONDOWN) { ptr_pad = 0; ptr_x = e.button.x; ptr_y = e.button.y; }
                 if (act == ADV) names_click(0);
                 else if (act == MENU) names_click(1);
-                else if (act == UP || act == DOWN) { ptr_pad = 1; }
+                else if (act == UP || act == DOWN || act == LEFT || act == RIGHT) { ptr_pad = 1; }
+                else if (act == QUIT) running = 0;
+                continue;
+            }
+            if (state == S_STAFF) {
+                if (act == ADV || act == MENU) staff_click();
+                else if (act == QUIT) running = 0;
+                continue;
+            }
+            if (state == S_BACKLOG) {
+                if (act == MENU) backlog_close();
+                else if (act == UP) backlog_move(-1);
+                else if (act == DOWN) backlog_move(1);
+                else if (act == ADV) backlog_move(backlog_hover == 0 ? -1 : 1);
+                else if (act == QUIT) running = 0;
+                continue;
+            }
+            if (state == S_ALB_VIEW && menu == M_NONE) {
+                if (act == ADV || act == RIGHT) alb_view_click(0);
+                else if (act == LEFT) { if (alb_idx > 0 && qh >= qt) { alb_idx--; alb_show_cur(); } }
+                else if (act == MENU) alb_view_click(1);
                 else if (act == QUIT) running = 0;
                 continue;
             }
@@ -2709,8 +4049,8 @@ int main(int argc, char **argv) {
                 opening_click(); continue;
             }
             if (act == ADV && menu_key(1)) continue;
-            if (act == UP && menu_key(2)) continue;
-            if (act == DOWN && menu_key(3)) continue;
+            if ((act == UP || act == LEFT) && menu_key(2)) continue;
+            if ((act == DOWN || act == RIGHT) && menu_key(3)) continue;
             if (act == MENU) {
                 if (menu_key(4)) continue;
                 if (state == S_WAIT || state == S_PAGE || state == S_CHOICE) menu_open(M_RCLICK);   /* 0x415110 */
@@ -2720,10 +4060,18 @@ int main(int argc, char **argv) {
             case ADV: press_a(now); break;
             case UP: move_choice(-1); break;
             case DOWN: move_choice(1); break;
+            case SKIP_TOG: if (in_game && menu == M_NONE && can_skip) skip_mode = !skip_mode; break;
+            case AUTOSKIP_TOG: auto_skip = !auto_skip; break;
             case INFO: show_info = !show_info; break;
             case QUIT: running = 0; break;
             default: break;
             }
+        }
+        /* hold Ctrl to fast-skip seen text (like original) */
+        if (in_game && menu == M_NONE) {
+            const uint8_t *ks = SDL_GetKeyboardState(NULL);
+            if (ks[SDL_SCANCODE_LCTRL] || ks[SDL_SCANCODE_RCTRL]) skip_mode = 1;
+            else if (skip_mode && !can_skip) skip_mode = 0;
         }
 #ifdef __SWITCH__
         if (!appletMainLoop()) running = 0;

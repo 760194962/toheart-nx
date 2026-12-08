@@ -110,6 +110,10 @@ int vm_run(Vm *vm) {
                 vm->wait_ms = a[1] | a[2] << 8 | a[3] << 16 | a[4] << 24;
                 return VM_WAIT;
             }
+            if (a[0] >= 1 && a[0] <= 3) {
+                int ms = vm->host.cmd(vm->host.ctx, 0x21, a);
+                if (ms > 0) { vm->wait_ms = ms; return VM_WAIT; }
+            }
             break;
         case 0x22: {
             int t = entry_pos(vm, a[0]);
@@ -119,6 +123,7 @@ int vm_run(Vm *vm) {
             break;
         }
         case 0x24: {                                   /* choice: msg n {text, rel}*n */
+            vm->op_pos = next - len;
             vm->choice_kind = 0x24; vm->msg = a[0]; vm->nchoices = 0;
             for (int i = 0; i < a[1] && i < VM_MAX_CHOICES; i++) {
                 vm->choice_msg[i] = a[2 + i * 2];
@@ -141,6 +146,7 @@ int vm_run(Vm *vm) {
             if (load(vm, vm->var[0xAB] + 1 + 0x30, 1) != 0) return VM_ERROR;
             break;
         case 0x2B: {                                   /* place choice */
+            vm->op_pos = next - len;
             vm->choice_kind = 0x2B; vm->msg = a[1]; vm->nchoices = 0;
             for (int k = 0; k < 12; k++) {
                 if (!vm->var[0xB1 + k]) continue;
@@ -171,7 +177,13 @@ int vm_run(Vm *vm) {
             vm->wait_ms = ms;
             return VM_WAIT;
         }
-        case 0x31: break;                              /* sets 0x43BDFC (skip-related) */
+        case 0x26: vm->op_pos = next; vm->host.cmd(vm->host.ctx, 0x26, a); break;
+        case 0x27: {
+            int ms = vm->host.cmd(vm->host.ctx, 0x27, a);
+            if (ms > 0) { vm->wait_ms = ms; return VM_WAIT; }
+            break;
+        }
+        case 0x31: vm->host.cmd(vm->host.ctx, 0x31, a); break;   /* sets 0x43BDFC (can skip) */
         case 0x34: { int v = vm->var[a[0]] + a[1]; vm->var[a[0]] = (uint8_t)(v > 255 ? 255 : v); break; }   /* 0x40CB80 */
         case 0x35: vm->var[a[0]] = vm->var[a[0]] <= a[1] ? 0 : (uint8_t)(vm->var[a[0]] - a[1]); break;
         case 0x6C: break;                              /* argument skipped */
