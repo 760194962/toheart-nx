@@ -18,6 +18,10 @@ typedef struct {
 int  lf2_decode(const uint8_t *d, size_t len, LF2Image *img);
 void lf2_free(LF2Image *img);
 
+/* LFG ("LEAFCODE", 16 colours, 0x41D700). tbl = the 256-byte table at 0x428EF8
+ * of LVNS3.EXE. Pixels are 0..15; x, y include the image's own offset. */
+int  lfg_decode(const uint8_t *d, size_t len, const uint8_t *tbl, LF2Image *img);
+
 /* SCN: list of blocks; each block = list of entries. */
 typedef struct {
     int nentries;

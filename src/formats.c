@@ -104,3 +104,42 @@ void scn_free(Scn *s) {
     }
     memset(s, 0, sizeof *s);
 }
+
+int lfg_decode(const uint8_t *d, size_t len, const uint8_t *tbl, LF2Image *img) {
+    memset(img, 0, sizeof *img);
+    if (len < 0x30 || memcmp(d, "LEAFCODE", 8) != 0 || !tbl) return -1;
+    for (int i = 0; i < 16; i++)
+        for (int k = 0; k < 3; k++) {
+            int n = i * 3 + k, c = d[8 + n / 2];
+            img->pal[i][k] = (uint8_t)(((n & 1) ? c & 15 : c >> 4) * 255 / 15);
+        }
+    img->npal = 16;
+    int x0 = (int16_t)(d[0x20] | d[0x21] << 8), y0 = (int16_t)(d[0x22] | d[0x23] << 8);
+    int x1 = (int16_t)(d[0x24] | d[0x25] << 8), y1 = (int16_t)(d[0x26] | d[0x27] << 8);
+    img->trans = d[0x29];
+    uint32_t size = d[0x2C] | d[0x2D] << 8 | d[0x2E] << 16 | (uint32_t)d[0x2F] << 24;
+    img->x = x0 * 8; img->y = y0; img->w = (x1 - x0) * 8 + 8; img->h = y1 - y0 + 1;
+    if (img->w <= 0 || img->h <= 0 || size > (uint32_t)(img->w * img->h)) return -1;
+    img->pixels = calloc((size_t)img->w * img->h, 1);
+    uint8_t ring[4096] = {0};
+    int ri = 0xFEE, cx = 0, cy = 0;
+    uint32_t n = 0;
+    size_t p = 0x30;
+#define PUT(v) do { uint8_t b_ = (v); ring[ri] = b_; ri = (ri + 1) & 0xFFF; \
+        img->pixels[cy * img->w + cx] = b_ >> 4; img->pixels[cy * img->w + cx + 1] = b_ & 15; \
+        if (++cy == img->h) { cy = 0; cx += 2; } n++; } while (0)
+    while (n < size && p < len) {
+        int flags = d[p++];
+        for (int bit = 0; bit < 8 && n < size && p < len; bit++) {
+            if (flags & (0x80 >> bit)) PUT(tbl[d[p++]]);
+            else {
+                if (p + 1 >= len) break;
+                int v = d[p] | d[p + 1] << 8, pos = v >> 4, cnt = (v & 15) + 3;
+                p += 2;
+                for (int i = 0; i < cnt && n < size; i++) { PUT(ring[pos]); pos = (pos + 1) & 0xFFF; }
+            }
+        }
+    }
+#undef PUT
+    return 0;
+}
