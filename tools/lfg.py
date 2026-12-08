@@ -5,20 +5,11 @@ Header: "LEAFCODE", 24 bytes palette (16 x RGB nibbles, x255/15), at 0x20 four
 s16 x0/8, y0, x1/8, y1, 0x28 mode (0), 0x29 transparent index, 0x2C pixel
 bytes. Data from 0x30: LZSS (flags MSB first, 1 = literal, ring 4096 of zeros
 from 0xFEE, back reference u16 LE: pos = v >> 4, len = (v & 15) + 3); literal
-bytes go through a nibble-interleave table (0x428EF8, rebuilt below). Each byte
+bytes go through a nibble-interleave table (the 256 bytes at 0x428EF8 of LVNS3.EXE). Each byte
 is two pixels side by side; the picture is filled in 2-pixel columns, top to
 bottom, left to right (0x41D700).
 """
 import struct, sys
-
-
-def table():
-    # 0x428EF8: bit k of the input -> bits of the two nibbles, planar to chunky
-    t = []
-    for b in range(256):
-        hi = ((b >> 0) & 1) | ((b >> 1) & 1) << 1 | ((b >> 2) & 1) << 2 | ((b >> 3) & 1) << 3
-        t.append(b)
-    return t
 
 
 def decode(f, tbl):
@@ -64,13 +55,11 @@ def decode(f, tbl):
 
 
 if __name__ == "__main__":
+    # usage: lfg.py IN.LFG OUT.png LVNS3.EXE (the 1997 EXE: .data raw 0x23000 = VA 0x425000)
     from PIL import Image
-    import pefile
-    tbl = None
-    if len(sys.argv) > 3:
-        pe = pefile.PE(sys.argv[3]); b = pe.get_memory_mapped_image()
-        tbl = list(b[0x28EF8:0x28EF8 + 256])
-    img = decode(open(sys.argv[1], "rb").read(), tbl or list(range(256)))
+    exe = open(sys.argv[3], "rb").read()
+    tbl = list(exe[0x23000 + 0x3EF8:0x23000 + 0x3EF8 + 256])
+    img = decode(open(sys.argv[1], "rb").read(), tbl)
     im = Image.new("RGB", (640, 480))
     for y in range(img["h"]):
         for x in range(img["w"]):

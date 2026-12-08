@@ -128,6 +128,8 @@ static int scroll_on;
 static uint32_t scroll_t0;
 static void scroll_compose(void);
 static void title_setup(void);
+static void newgame_act(int a);
+static void new_game(void);
 static int op_waiting;
 static void scroll_prepare(void);
 static int name_step;
@@ -377,7 +379,7 @@ static void h_trace(void *ctx, const char *m) { (void)ctx; snprintf(last_trace, 
 
 enum { ST_ANIM, ST_WAIT, ST_SCENE, ST_TRANS, ST_SET, ST_CLEAR, ST_MUSIC, ST_ACT, ST_ZOOM, ST_UNTIL };
 static uint32_t op_t0;                                 /* opening: 0x43DCA4, the clock 0x407380 waits on */
-enum { ACT_SHOWBACK, ACT_ERASE, ACT_CHR, ACT_PALMARK, ACT_SHAKE, ACT_SE_LOAD, ACT_FRAME, ACT_SE_PLAY, ACT_SE_STOP, ACT_CLOCK, ACT_BLANK, ACT_PUNCH, ACT_LOGO, ACT_OPDRAW, ACT_SCROLL, ACT_TITLE_SHOW, ACT_OPENING_END, ACT_MUSIC, ACT_WEATHER, ACT_BG, ACT_OPT0, ACT_TITLE_BACK, ACT_TITLE_SETUP, ACT_OPWAIT };
+enum { ACT_SHOWBACK, ACT_ERASE, ACT_CHR, ACT_PALMARK, ACT_SHAKE, ACT_SE_LOAD, ACT_FRAME, ACT_SE_PLAY, ACT_SE_STOP, ACT_CLOCK, ACT_BLANK, ACT_PUNCH, ACT_LOGO, ACT_OPDRAW, ACT_SCROLL, ACT_TITLE_SHOW, ACT_OPENING_END, ACT_MUSIC, ACT_WEATHER, ACT_BG, ACT_OPT0, ACT_TITLE_BACK, ACT_TITLE_SETUP, ACT_OPWAIT, ACT_NEWGAME };
 static void act_more(int act, int a, int b);
 static void logo_frame(int kind, int k);
 static void op_draw(int n);
@@ -921,6 +923,7 @@ static void act_more(int act, int a, int b) {
     case ACT_TITLE_BACK: title_logo(); break;
     case ACT_TITLE_SETUP: title_setup(); break;
     case ACT_OPWAIT: op_waiting = 1; break;
+    case ACT_NEWGAME: newgame_act(a); break;
     case ACT_BLANK:                                    /* 0x403C40 / 0x403CB0 and pal_restore */
         fill(screen, rgb(0, 0, 0)); fill(back, rgb(0, 0, 0)); memset(textl, 0, sizeof textl);
         break;
@@ -1787,14 +1790,14 @@ static int menu_key(int act) {                         /* act: 1 A, 2 up, 3 down
             uint8_t d[9028];
             game_slot = k;
             if (sav_read(k, d)) { menu = M_TITLE; menu_n = 2; menu_cur = 0; menu_draw(); }
-            else { menu = M_NONE; memset(textl, 0, sizeof textl); start_game(); }
+            else new_game();
         } else {
             uint8_t d[9028];
             if (sav_read(k, d)) { menu = M_NONE; memset(textl, 0, sizeof textl); memset(textl_save, 0, sizeof textl_save); game_load(k); }
         }
     } else if (menu == M_TITLE) {                      /* 続きから / 初めから for the chosen slot */
         menu = M_NONE; memset(textl, 0, sizeof textl); memset(textl_save, 0, sizeof textl_save);
-        if (menu_cur == 0) game_load(game_slot); else start_game();
+        if (menu_cur == 0) game_load(game_slot); else new_game();
     } else if (menu == M_TOP) {                        /* 0x40DD80 */
         switch (menu_cur) {
         case 0: menu_slots_save = 0; menu_ret = M_TOP; menu = M_SLOTS; menu_n = 5; menu_cur = game_slot; menu_draw(); break;
@@ -2142,6 +2145,220 @@ static int mouse_move(int x, int y) {                  /* returns 1 if something
     return 0;
 }
 
+
+/* ---------------- name entry (0x41F840, one name: 0x41FC60) ----------------
+ * Everything is mouse driven: the six-character name at (176, 24), the buttons
+ * ← → 削除 元に戻す (0x42AC48), the tabs かな / 読み / 画数 / 決定 at y 434
+ * (0x42AC98), a 20 x 8 grid of characters at (32, 76) every 28 px with page
+ * arrows in column 21, and for 読み/画数 the reading or stroke list at (32, 326).
+ * Hovered items turn 0xE8. Order: family name, given name, nickname (kana
+ * only), what friends call him; right click goes back one; then a summary with
+ * はい / いいえ. The kana nickname also gives the katakana one (name 4). */
+enum { S_NAMES = 101 };
+static int nm_step, nm_idx, nm_kana, nm_cur, nm_mode, nm_page, nm_sel;
+static uint16_t nm_buf[6], nm_work[4][6];
+static int nm_hover_btn = -1, nm_hover_tab = -1, nm_hover_grid = -1, nm_hover_low = -1, nm_confirm, nm_ccur;
+static uint16_t nm_grid[8 * 21], nm_low[60];
+static int nm_btn_r[4][4], nm_tab_r[4][4], nm_conf_r[2][4];
+static int ptr_x = 320, ptr_y = 240, ptr_pad, pad_dx, pad_dy;           /* the pointer; the pad moves it like 0x41FC60's keys */
+
+static const int NM_ORDER[4] = {0, 1, 3, 2};             /* 0x41F840: names 0, 1, 3 (kana), 2 */
+
+static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+static void tl_rect(int x0, int y0, int x1, int y1, int c) {  /* 0x403B60 into the text layer */
+    uint32_t col = pal_text(c);
+    for (int y = y0; y <= y1 && y < H; y++) for (int x = x0; x <= x1 && x < W; x++) textl[y * W + x] = col;
+}
+static void nm_glyph(int x, int y, int v, int c) { if (v && v != 0xFFFF) glyph_cb(NULL, v - 1, x, y, c, 0xE4); }
+static void nm_number(int x, int y, int n, int c) {      /* "%!2d": two digits, right aligned */
+    if (n >= 10) glyph_cb(NULL, ascii_glyph('0' + n / 10), x, y, c, 0xE4);
+    glyph_cb(NULL, ascii_glyph('0' + n % 10), x + 24, y, c, 0xE4);
+}
+static void nm_list(const uint8_t *list, int count) {    /* 0x421100 / 0x421260 / 0x4213E0 */
+    memset(nm_grid, 0, sizeof nm_grid);
+    int v = nm_page * 20;
+    for (int r = 0; r < 8 && v < count; r++)
+        for (int c = 0; c < 20 && v < count; c++, v++) nm_grid[r * 21 + c] = be16(list + v * 2);
+    if (nm_page > 0) nm_grid[20] = 251;
+    if (v < count) nm_grid[7 * 21 + 20] = 252;
+}
+static void nm_fill(void) {
+    const uint8_t *list = NULL; int count = 0;
+    if (nm_mode == 0) { list = exe_ptr(0x42AD10); count = 360; }
+    else {
+        uint32_t pt = nm_mode == 1 ? 0x42CE80 : 0x42E4E8, lt = nm_mode == 1 ? 0x42CDB8 : 0x42E488;
+        const uint8_t *pp = exe_ptr(pt + nm_sel * 4), *lp = exe_ptr(lt + nm_sel * 4);
+        if (pp && lp) { list = exe_ptr((uint32_t)(pp[0] | pp[1] << 8 | pp[2] << 16 | (uint32_t)pp[3] << 24)); count = (int)(lp[0] | lp[1] << 8) / 2; }
+    }
+    if (list) nm_list(list, count); else memset(nm_grid, 0, sizeof nm_grid);
+    memset(nm_low, 0, sizeof nm_low);
+    if (nm_mode == 1) { const uint8_t *r = exe_ptr(0x42AFE0); for (int i = 0; i < 60 && r; i++) nm_low[i] = be16(r + i * 2); }
+}
+static void nm_draw(void) {
+    memset(textl, 0, sizeof textl);
+    if (nm_confirm) {                                  /* 0x41F840 summary */
+        static const uint32_t LBL[4] = {0x42AB9D, 0x42ABB5, 0x42ABE5, 0x42ABCD};
+        static const int ROW[4] = {0, 1, 3, 2};
+        for (int k = 0; k < 4; k++) {
+            menu_text(exe_ptr(LBL[k]), 176, 90 + k * 40, 0xE5);
+            for (int j = 0; j < 6; j++) { uint16_t v = nm_work[ROW[k]][j]; if (v != 258) nm_glyph(320 + j * 24, 90 + k * 40, v, 0xE5); }
+        }
+        menu_text(exe_ptr(0x429370), 224, 280, 0xE5);
+        for (int i = 0; i < 2; i++) {
+            menu_text(exe_str(0x4293A0, i), 272, 318 + i * 34, i == nm_ccur ? 0xE5 : 0xE6);
+            nm_conf_r[i][0] = mt_x0; nm_conf_r[i][1] = mt_y0; nm_conf_r[i][2] = mt_x1; nm_conf_r[i][3] = mt_y1 + 6;
+        }
+        return;
+    }
+    menu_text(exe_str(0x42ABF8, nm_idx), 0, 0, 0xE5);
+    for (int i = 0; i < 6; i++) nm_glyph(176 + i * 24, 24, nm_buf[i], i == nm_cur ? 0xE8 : 0xE5);   /* 0x420ED0 */
+    tl_rect(18, 58, 625, 61, 0xE4); tl_rect(16, 56, 623, 59, 0xE5);
+    tl_rect(18, 310, 625, 313, 0xE4); tl_rect(16, 308, 623, 311, 0xE5);
+    if (nm_mode) { tl_rect(18, 422, 625, 425, 0xE4); tl_rect(16, 420, 623, 423, 0xE5); }
+    for (int i = 0; i < 4; i++) {
+        menu_text(exe_str(0x42AC48, i), 0, 0, i == nm_hover_btn ? 0xE8 : 0xE5);
+        nm_btn_r[i][0] = mt_x0; nm_btn_r[i][1] = mt_y0; nm_btn_r[i][2] = mt_x1; nm_btn_r[i][3] = mt_y1;
+    }
+    for (int i = 0; i < 4; i++) {
+        nm_tab_r[i][2] = -1;
+        if (nm_kana && i != 0 && i != 3) continue;
+        menu_text(exe_str(0x42AC98, i), 0, 0, i == nm_hover_tab ? 0xE8 : 0xE5);
+        nm_tab_r[i][0] = mt_x0; nm_tab_r[i][1] = mt_y0; nm_tab_r[i][2] = mt_x1; nm_tab_r[i][3] = mt_y1;
+        if (i == nm_mode) nm_glyph(mt_x0 - 24, mt_y0, 250, 0xE5);
+    }
+    for (int i = 0; i < 8 * 21; i++)
+        if (nm_grid[i]) nm_glyph(32 + (i % 21) * 28, 76 + (i / 21) * 28, nm_grid[i], i == nm_hover_grid ? 0xE8 : 0xE5);
+    if (nm_mode == 1)
+        for (int i = 0; i < 60; i++) if (nm_low[i]) nm_glyph(32 + (i % 20) * 28, 326 + (i / 20) * 28, nm_low[i], i == nm_hover_low ? 0xE8 : 0xE5);
+    if (nm_mode == 2)
+        for (int i = 0; i < 24; i++) nm_number(32 + (i % 8) * 72, 326 + (i / 8) * 28, i + 1, i == nm_hover_low ? 0xE8 : 0xE5);
+}
+static int in_r(const int *r, int x, int y) { return r[2] >= 0 && x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3]; }
+static int nm_hit_grid(int x, int y) {
+    if (x < 32 || x >= 620 || y < 76 || y >= 300 || (x - 32) % 28 >= 24 || (y - 76) % 28 >= 24) return -1;
+    return (y - 76) / 28 * 21 + (x - 32) / 28;
+}
+static int nm_hit_low(int x, int y) {
+    if (nm_mode == 1) {
+        if (x < 32 || x >= 592 || y < 326 || y >= 410 || (x - 32) % 28 >= 24 || (y - 326) % 28 >= 24) return -1;
+        int i = (y - 326) / 28 * 20 + (x - 32) / 28; return nm_low[i] ? i : -1;
+    }
+    if (nm_mode == 2) {
+        if (x < 32 || x >= 608 || y < 326 || y >= 410 || (x - 32) % 72 >= 48 || (y - 326) % 28 >= 24) return -1;
+        return (y - 326) / 28 * 8 + (x - 32) / 72;
+    }
+    return -1;
+}
+static void nm_begin_step(void) {
+    nm_idx = NM_ORDER[nm_step]; nm_kana = nm_idx == 3;
+    memcpy(nm_buf, nm_work[nm_idx], sizeof nm_buf);
+    nm_cur = 0; nm_mode = 0; nm_page = 0; nm_sel = 0;
+    nm_hover_btn = nm_hover_tab = nm_hover_grid = nm_hover_low = -1;
+    nm_fill(); nm_draw();
+}
+static void names_finish(int store);
+static void names_start(void) {                         /* 0x41F840 */
+    for (int k = 0; k < 4; k++) for (int j = 0; j < 6; j++) nm_work[k][j] = names[k * 6 + j] == 0xFFFF ? 258 : names[k * 6 + j];
+    nm_step = 0; nm_confirm = 0; state = S_NAMES;
+    nm_begin_step();
+}
+static void names_mouse(int x, int y) {
+    ptr_x = x; ptr_y = y;
+    if (nm_confirm) {
+        for (int i = 0; i < 2; i++) if (in_r(nm_conf_r[i], x, y) && nm_ccur != i) { nm_ccur = i; nm_draw(); }
+        return;
+    }
+    int b = -1, t = -1, g = nm_hit_grid(x, y), l = nm_hit_low(x, y);
+    for (int i = 0; i < 4; i++) { if (in_r(nm_btn_r[i], x, y)) b = i; if (in_r(nm_tab_r[i], x, y)) t = i; }
+    if (g >= 0 && !nm_grid[g]) g = -1;
+    if (b != nm_hover_btn || t != nm_hover_tab || g != nm_hover_grid || l != nm_hover_low) {
+        nm_hover_btn = b; nm_hover_tab = t; nm_hover_grid = g; nm_hover_low = l; nm_draw();
+    }
+}
+static void names_click(int right) {
+    if (nm_confirm) {
+        if (right) return;
+        if (!in_r(nm_conf_r[nm_ccur], ptr_x, ptr_y) && !ptr_pad) return;
+        if (nm_ccur == 0) { names_finish(1); return; }
+        for (int k = 0; k < 4; k++) for (int j = 0; j < 6; j++) nm_work[k][j] = names[k * 6 + j] == 0xFFFF ? 258 : names[k * 6 + j];
+        nm_confirm = 0; nm_step = 0; nm_begin_step(); return;       /* いいえ: from the start */
+    }
+    if (right) {                                       /* back one name; from the first, leave them as they were */
+        if (nm_step == 0) { names_finish(0); return; }
+        nm_step--; nm_begin_step(); return;
+    }
+    int x = ptr_x, y = ptr_y;
+    names_mouse(x, y);
+    if (nm_hover_btn >= 0) {
+        switch (nm_hover_btn) {
+        case 0: if (nm_cur > 0) nm_cur--; break;
+        case 1: if (nm_cur < 5 && nm_buf[nm_cur] != 258) nm_cur++; break;
+        case 2: if (nm_buf[nm_cur] != 258) { for (int i = nm_cur; i < 5; i++) nm_buf[i] = nm_buf[i + 1]; nm_buf[5] = 258; } break;
+        case 3: { const uint8_t *pp = exe_ptr(0x42ACF8 + nm_idx * 4);   /* 元に戻す */
+            const uint8_t *d = pp ? exe_ptr((uint32_t)(pp[0] | pp[1] << 8 | pp[2] << 16 | (uint32_t)pp[3] << 24)) : NULL;
+            if (d) for (int i = 0; i < 6; i++) nm_buf[i] = be16(d + i * 2);
+            nm_cur = 0; break; }
+        }
+        nm_draw(); return;
+    }
+    if (nm_hover_tab >= 0) {
+        if (nm_hover_tab == 3) {                         /* 決定 */
+            if (nm_buf[0] == 258) return;
+            memcpy(nm_work[nm_idx], nm_buf, sizeof nm_buf);
+            if (++nm_step < 4) nm_begin_step();
+            else { nm_confirm = 1; nm_ccur = 0; nm_draw(); }
+            return;
+        }
+        if (nm_hover_tab != nm_mode) { nm_mode = nm_hover_tab; nm_page = 0; nm_sel = 0; nm_fill(); }
+        nm_draw(); return;
+    }
+    if (nm_hover_low >= 0 && nm_hover_low != nm_sel) { nm_sel = nm_hover_low; nm_page = 0; nm_fill(); nm_draw(); return; }
+    if (nm_hover_grid >= 0) {
+        uint16_t v = nm_grid[nm_hover_grid];
+        if (v == 251) { nm_page--; nm_fill(); }
+        else if (v == 252) { nm_page++; nm_fill(); }
+        else { nm_buf[nm_cur] = v; if (nm_cur < 5) nm_cur++; }
+        nm_hover_grid = -1; names_mouse(x, y); nm_draw();
+    }
+}
+
+
+static void names_finish(int store) {
+    if (store) {
+        for (int k = 0; k < 4; k++) for (int j = 0; j < 6; j++) names[k * 6 + j] = nm_work[k][j] == 258 ? 0xFFFF : nm_work[k][j];
+        for (int j = 0; j < 6; j++) {                  /* name 4: the nickname in katakana */
+            int v = nm_work[3][j];
+            if (v >= 64 && v <= 143) v += 81; else if (v >= 145 && v <= 224) v -= 81;
+            names[24 + j] = v == 258 ? 0xFFFF : (uint16_t)v;
+        }
+    }
+    memset(textl, 0, sizeof textl);
+    state = S_OPENING; op_waiting = 0;                 /* the rest of 0x406490: out, then the script */
+    qh = qt = 0; q_started = 0;
+    out_effect(0);
+    enqueue(ST_ACT, ACT_WEATHER, 0, 0, 0);
+    enqueue(ST_ACT, ACT_BLANK, 0, 0, 0);
+    enqueue(ST_ACT, ACT_NEWGAME, 0, 1, 0);
+}
+
+/* 0x406490 for a new game: song 2 on background 11 with petals, dim, names */
+static void new_game(void) {
+    qh = qt = 0; q_started = 0; menu = M_NONE; memset(textl, 0, sizeof textl);
+    state = S_OPENING; op_waiting = 0;
+    out_effect(0);
+    enqueue(ST_ACT, ACT_WEATHER, 0, 0, 0);
+    enqueue(ST_ACT, ACT_NEWGAME, 0, 0, 0);
+    in_effect(0);
+    enqueue(ST_WAIT, 0, 300, 0, 0);                    /* wait_ticks(30) */
+    enqueue(ST_ANIM, D_DIM, 300, 0, 0);                /* pal_dim */
+    enqueue(ST_ACT, ACT_NEWGAME, 0, 2, 0);
+}
+static void newgame_act(int a) {
+    if (a == 0) { mus_cur = 0xFF; mus_play(2, 1); clear_slots(); h_bg(11); weather = 0; weather_set(4); }
+    else if (a == 2) names_start();
+    else { mus_do(MUS_FADE_STOP, 0, 0); mus_cur = 0xFF; mus_state = 0; start_game(); }
+}
+
 static void opening_click(void) {
     if (op_waiting) title_open();
     else { mus_do(MUS_FADE_STOP, 0, 0); mus_cur = 0xFF; mus_state = 0; title_return(); }
@@ -2192,6 +2409,21 @@ int main(int argc, char **argv) {
         return r;
     }
     /* test mode: toheart-nx DIR --cmd OP A0 A1 VARAB VARAE MS OUT.bmp: one command on background 1 */
+    /* test mode: toheart-nx DIR --names OUT.bmp [X Y | r]...: the name entry after clicks */
+    if (argc > 3 && strcmp(argv[2], "--names") == 0) {
+        text_reset(); h_bg(11); memcpy(screen, back, sizeof screen); disp = disp_from = D_DIM;
+        names_start();
+        for (int i = 4; i < argc; i++) {
+            if (strcmp(argv[i], "r") == 0) { names_click(1); continue; }
+            if (i + 1 < argc) { names_mouse(atoi(argv[i]), atoi(argv[i + 1])); names_click(0); i++; }
+        }
+        now_ms = 100; present();
+        SDL_Surface *sf = SDL_CreateRGBSurfaceFrom(fb, W, H, 32, W * 4, 0xFF0000, 0xFF00, 0xFF, 0);
+        SDL_SaveBMP(sf, argv[3]); SDL_FreeSurface(sf);
+        for (int k = 0; k < 30; k++) printf("%X ", names[k]);
+        printf("\nstate %d step %d\n", state, nm_step);
+        return 0;
+    }
     /* test mode: toheart-nx DIR --opening OUTPREFIX MS...: frames of the logo/opening */
     if (argc > 4 && strcmp(argv[2], "--opening") == 0) {
         now_ms = 1000; opening_start();
@@ -2332,6 +2564,34 @@ int main(int argc, char **argv) {
         uint32_t now = SDL_GetTicks();
         while (SDL_PollEvent(&e)) {
             enum { NONE, ADV, UP, DOWN, INFO, QUIT, MENU } act = NONE;
+            {   /* held d-pad / stick for the name entry pointer */
+                int b = -1, down = 0;
+#ifdef __SWITCH__
+                if (e.type == SDL_JOYBUTTONDOWN || e.type == SDL_JOYBUTTONUP) { b = e.jbutton.button; down = e.type == SDL_JOYBUTTONDOWN; b = b == 12 ? 0 : b == 13 ? 1 : b == 14 ? 2 : b == 15 ? 3 : -1; }
+                if (e.type == SDL_JOYAXISMOTION && e.jaxis.axis < 2) {
+                    int v = e.jaxis.value / 4096;
+                    if (e.jaxis.axis == 0) pad_dx = v; else pad_dy = v;
+                }
+#else
+                if (e.type == SDL_CONTROLLERBUTTONDOWN || e.type == SDL_CONTROLLERBUTTONUP) {
+                    down = e.type == SDL_CONTROLLERBUTTONDOWN;
+                    switch (e.cbutton.button) {
+                    case SDL_CONTROLLER_BUTTON_DPAD_LEFT: b = 0; break;
+                    case SDL_CONTROLLER_BUTTON_DPAD_UP: b = 1; break;
+                    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: b = 2; break;
+                    case SDL_CONTROLLER_BUTTON_DPAD_DOWN: b = 3; break;
+                    }
+                }
+                if (e.type == SDL_CONTROLLERAXISMOTION && e.caxis.axis < 2) {
+                    int v = e.caxis.value / 4096;
+                    if (e.caxis.axis == 0) pad_dx = v; else pad_dy = v;
+                }
+#endif
+                if (b == 0) pad_dx = down ? -8 : 0;
+                if (b == 2) pad_dx = down ? 8 : 0;
+                if (b == 1) pad_dy = down ? -8 : 0;
+                if (b == 3) pad_dy = down ? 8 : 0;
+            }
             switch (e.type) {
             case SDL_QUIT: act = QUIT; break;
             case SDL_KEYDOWN:
@@ -2344,7 +2604,10 @@ int main(int argc, char **argv) {
                 case SDLK_ESCAPE: act = QUIT; break;
                 }
                 break;
-            case SDL_MOUSEMOTION: mouse_move(e.motion.x, e.motion.y); break;
+            case SDL_MOUSEMOTION:
+                ptr_pad = 0;
+                if (state == S_NAMES) names_mouse(e.motion.x, e.motion.y); else mouse_move(e.motion.x, e.motion.y);
+                break;
             case SDL_MOUSEBUTTONDOWN:
                 if (e.button.button == SDL_BUTTON_LEFT) {
                     act = ADV;
@@ -2379,6 +2642,14 @@ int main(int argc, char **argv) {
                 break;
 #endif
             }
+            if (state == S_NAMES) {                    /* mouse, or the pad moving a pointer (0x41FC60) */
+                if (e.type == SDL_MOUSEBUTTONDOWN) { ptr_pad = 0; ptr_x = e.button.x; ptr_y = e.button.y; }
+                if (act == ADV) names_click(0);
+                else if (act == MENU) names_click(1);
+                else if (act == UP || act == DOWN) { ptr_pad = 1; }
+                else if (act == QUIT) running = 0;
+                continue;
+            }
             if ((act == ADV || act == MENU) && state == S_OPENING) {    /* a click ends the opening (0x407380) */
                 opening_click(); continue;
             }
@@ -2403,8 +2674,34 @@ int main(int argc, char **argv) {
         if (!appletMainLoop()) running = 0;
 #endif
         if (quit_req) running = 0;
+        if (state == S_NAMES) {                        /* held directions move the pointer 8 px per 10 ms */
+            static uint32_t last_move;
+            uint32_t tnow = SDL_GetTicks();
+            if (tnow - last_move >= 10) {
+                last_move = tnow;
+                const uint8_t *ks = SDL_GetKeyboardState(NULL);
+                int dx = 0, dy = 0;
+                if (ks[SDL_SCANCODE_LEFT]) dx -= 8;
+                if (ks[SDL_SCANCODE_RIGHT]) dx += 8;
+                if (ks[SDL_SCANCODE_UP]) dy -= 8;
+                if (ks[SDL_SCANCODE_DOWN]) dy += 8;
+                dx += pad_dx; dy += pad_dy;
+                if (dx || dy) {
+                    ptr_pad = 1;
+                    ptr_x += dx; ptr_y += dy;
+                    ptr_x = ptr_x < 0 ? 0 : ptr_x > 639 ? 639 : ptr_x;
+                    ptr_y = ptr_y < 0 ? 0 : ptr_y > 479 ? 479 : ptr_y;
+                    names_mouse(ptr_x, ptr_y);
+                }
+            }
+        }
         update(SDL_GetTicks());
         present();
+        if (state == S_NAMES && ptr_pad)              /* a pointer for the pad */
+            for (int j = 0; j < 16; j++) for (int i = 0; i <= j / 2 + 1 && i < 10; i++) {
+                int x = ptr_x + i, y = ptr_y + j;
+                if (x < W && y < H) fb[y * W + x] = (i == 0 || i == j / 2 + 1 || j == 15) ? 0xFF000000 : 0xFFFFFFFF;
+            }
         if (show_info) draw_info();
         if (state == S_END && status[0]) {
             for (int i = 0; i < W * 30; i++) fb[i] = 0xFF400000;
