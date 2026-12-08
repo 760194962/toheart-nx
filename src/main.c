@@ -7,6 +7,7 @@
 #include <SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <math.h>
 #include <string.h>
 #include <strings.h>
 #include <dirent.h>
@@ -108,6 +109,9 @@ static int chan(int state, int c, int is_text) {
 
 static int shake_dx, shake_dy;                         /* quake offset, image coordinates */
 static int zoom_dir = -1;                              /* effect 30: 1 in, 0 out, -1 off */
+static int punch_mode = -1;
+static uint32_t punch_t0;
+static void punch_rect(int *x, int *y, int *w, int *h);
 static uint32_t zoom_t0;
 
 static void present(void) {
@@ -129,7 +133,11 @@ static void present(void) {
             if (sx < 0 || sx >= W || sy < 0 || sy >= H) { fb[i] = rgb(0, 0, 0); continue; }
         }
         int si = (shake_dx || shake_dy) ? sy * W + sx : i;
-        if (zoom_dir >= 0) {
+        if (punch_mode >= 0) {
+            int px, py, pw, ph; punch_rect(&px, &py, &pw, &ph);
+            if (pw <= 0 || ph <= 0) { fb[i] = rgb(0, 0, 0); continue; }
+            si = (py + (i / W) * ph / H) * W + px + (i % W) * pw / W;
+        } else if (zoom_dir >= 0) {
             int ww = W - 2 * zx, hh = H - 2 * zy;
             if (ww <= 0 || hh <= 0) { fb[i] = rgb(0, 0, 0); continue; }
             si = (zy + (i / W) * hh / H) * W + zx + (i % W) * ww / W;
@@ -185,6 +193,28 @@ static void chr_palette(int chr, LF2Image *img) {
 
 static const int POS_X[3] = {0, 320, 160};          /* 0x42E554 */
 
+/* colour filter (0x406160) on palette entries 0-227, i.e. on everything but the
+ * text: 1 sepia, 2/3/4 grey in red/green/blue, 5 negative, 6 darker (x10/15).
+ * filter = 0x434D5A (kept for characters loaded later), filter_next = 0x434DEE
+ * (set by 47, used by the next background/CG). */
+static int filter, filter_next;
+static void apply_filter(uint32_t *buf, int f) {
+    if (f < 1 || f > 6) return;
+    for (int i = 0; i < W * H; i++) {
+        int r = buf[i] >> 16 & 0xFF, g = buf[i] >> 8 & 0xFF, b = buf[i] & 0xFF;
+        int y = (r * 30 + g * 59 + b * 11 + 50) / 100;
+        switch (f) {
+        case 1: r = y; g = y * 230 / 255; b = y * 150 / 255; break;
+        case 2: r = y; g = b = 0; break;
+        case 3: g = y; r = b = 0; break;
+        case 4: b = y; r = g = 0; break;
+        case 5: r = 255 - r; g = 255 - g; b = 255 - b; break;
+        case 6: r = r * 10 / 15; g = g * 10 / 15; b = b * 10 / 15; break;
+        }
+        buf[i] = rgb(r, g, b);
+    }
+}
+
 static void compose(void) {
     memcpy(back, clean, sizeof back);
     for (int o = 0; o <= slot_order; o++)
@@ -202,6 +232,7 @@ static void compose(void) {
             blit(back, &img, x + img.x, img.y, (const uint8_t (*)[3])img.pal);
             lf2_free(&img);
         }
+    apply_filter(back, filter);
 }
 
 static void clear_slots(void) { for (int s = 0; s < 6; s++) slots[s].id = -1; slot_order = 0; }
@@ -222,6 +253,7 @@ static int h_load_script(void *ctx, int id, Scn *out) {
 
 static void h_bg(int n) {                             /* 0x405930 */
     clear_slots();
+    filter = filter_next; filter_next = 0;
     switch (n) {
     case 0x00: fill(clean, rgb(0, 0, 0)); break;
     case 0xFE: fill(clean, rgb(255, 255, 255)); break;
@@ -268,6 +300,7 @@ static void h_fill(int c) {                             /* 0x405DD0, shown at on
 }
 
 static void h_cg(int kind, int n) {
+    filter = filter_next; filter_next = 0;
     char name[16];
     snprintf(name, sizeof name, "%c%02X.LF2", kind, n);
     clear_slots();
@@ -316,7 +349,7 @@ static void h_trace(void *ctx, const char *m) { (void)ctx; snprintf(last_trace, 
 /* ---------------- display steps (fades, waits, scene changes) ---------------- */
 
 enum { ST_ANIM, ST_WAIT, ST_SCENE, ST_TRANS, ST_SET, ST_CLEAR, ST_MUSIC, ST_ACT, ST_ZOOM };
-enum { ACT_SHOWBACK, ACT_ERASE, ACT_CHR, ACT_PALMARK, ACT_SHAKE, ACT_SE_LOAD, ACT_FRAME, ACT_SE_PLAY, ACT_SE_STOP, ACT_CLOCK, ACT_BLANK };
+enum { ACT_SHOWBACK, ACT_ERASE, ACT_CHR, ACT_PALMARK, ACT_SHAKE, ACT_SE_LOAD, ACT_FRAME, ACT_SE_PLAY, ACT_SE_STOP, ACT_CLOCK, ACT_BLANK, ACT_PUNCH };
 static void act_more(int act, int a, int b);
 static void se_load(int n);
 typedef struct { int kind, to, dur, op, n; } Step;
@@ -832,6 +865,7 @@ static void act_more(int act, int a, int b) {
         if (load_lf2(name, &img) == 0) { blit(back, &img, 160 + img.x, img.y, (const uint8_t (*)[3])img.pal); lf2_free(&img); }
         break;
     }
+    case ACT_PUNCH: punch_mode = a; punch_t0 = now_ms; break;
     case ACT_BLANK:                                    /* 0x403C40 / 0x403CB0 and pal_restore */
         fill(screen, rgb(0, 0, 0)); fill(back, rgb(0, 0, 0)); memset(textl, 0, sizeof textl);
         break;
@@ -918,6 +952,35 @@ static int time_set(int n) {
     return ms;
 }
 
+/* ---- 0x408A20: a zoom that swells and returns along a sine over 1.2 s (n = 0, from
+ * the centre) or 2 s (n = 1..5, anchored top-left, top-right, top, bottom, centre
+ * at half strength), with sound effect 24 or 40. */
+static int punch_dur;
+static int punch(int n) {
+    int se = n == 0 ? 24 : 40, prev = se_cur;
+    punch_dur = n == 0 ? 1200 : 2000;
+    if (se_enabled) { se_load(se); audio_se_play(1, 0); }
+    int ms = enqueue(ST_ACT, ACT_PUNCH, punch_dur, n, 0);
+    enqueue(ST_ACT, ACT_PUNCH, 0, -1, 0);
+    if (se_enabled && prev != 0xFF) enqueue(ST_ACT, ACT_SE_LOAD, 0, prev, 0);
+    return ms;
+}
+static void punch_rect(int *x, int *y, int *w, int *h) {   /* source rectangle, bottom-up y as in the EXE */
+    uint32_t e = now_ms - punch_t0;
+    if ((int)e > punch_dur) e = punch_dur;
+    double s = sin(3.14159265358979 * (int)(e * 180 / punch_dur) / 180.0);
+    int sx = (int)(s * 320), sy = (int)(s * 240);
+    switch (punch_mode) {
+    case 0: *x = (int)(s * 160); *y = (int)(s * 120); *w = W - 2 * *x; *h = H - 2 * *y; break;
+    case 1: *x = 0; *y = sy; *w = W - sx; *h = H - sy; break;
+    case 2: *x = sx; *w = W - sx; *y = sy; *h = H - sy; break;
+    case 3: *w = W - sx; *x = sx / 2; *y = sy; *h = H - sy; break;
+    case 4: *w = W - sx; *x = sx / 2; *y = 0; *h = H - sy; break;
+    default: *w = W - sx; *x = sx / 2; *y = sy / 2; *h = H - sy; break;
+    }
+    *y = H - *y - *h;                                  /* to top-down */
+}
+
 /* one media/screen opcode, from the bytecode or from a message */
 static int cmd(void *ctx, int op, const uint8_t *a) {
     (void)ctx;
@@ -979,6 +1042,10 @@ static int cmd(void *ctx, int op, const uint8_t *a) {
     case 0xA1: audio_se_unload(); se_cur = 0xFF; return 0;
     case 0xBC: case 0x92: return quake(a[0]);         /* 0x408280 */
     case 0x32: case 0xF5: return date_set(a[0]);
+    case 0x46: filter = a[0]; compose(); apply_filter(screen, a[0]); return 0;   /* filter, shown at once */
+    case 0x47: filter_next = a[0]; return 0;
+    case 0x48: filter = a[0]; compose(); return 0;
+    case 0xF8: case 0x9A: return punch(a[0]);
     case 0x33: case 0xF6: return time_set(a[0]);
     case 0xA2: audio_se_play(a[0], 0); return 0;                 /* loops (0 = endless) */
     case 0xA7: audio_se_play(a[0], a[1] * 20); return 0;         /* with a fade-in */
