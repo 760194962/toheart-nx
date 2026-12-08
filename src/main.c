@@ -107,7 +107,20 @@ static int chan(int state, int c, int is_text) {
     }
 }
 
+static Disc disc;
+static int use_disc;
 static int shake_dx, shake_dy;                         /* quake offset, image coordinates */
+static void weather_draw(uint32_t *out, const uint32_t *textlayer);
+static int present_p = 256;
+static int chan(int state, int c, int is_text);
+static uint32_t disp_color(uint32_t c) {               /* a palette colour 0-227 as the display shows it now */
+    int o[3];
+    for (int k = 0; k < 3; k++) {
+        int v = c >> (16 - 8 * k) & 0xFF, a0 = chan(disp_from, v, 0), a1 = chan(disp, v, 0);
+        o[k] = a0 + (a1 - a0) * present_p / 256;
+    }
+    return 0xFF000000u | o[0] << 16 | o[1] << 8 | o[2];
+}
 static int zoom_dir = -1;                              /* effect 30: 1 in, 0 out, -1 off */
 static int punch_mode = -1;
 static uint32_t punch_t0;
@@ -151,6 +164,8 @@ static void present(void) {
         }
         fb[i] = rgb(out[0], out[1], out[2]);
     }
+    present_p = p;
+    weather_draw(fb, textl);
 }
 
 /* ---------------- images ---------------- */
@@ -593,7 +608,10 @@ static int mus_scene(int *act, int *n) {
 
 static int shown_bg = 0xFF, shown_v = 0xFF, shown_h = 0xFF;   /* 0x434D4A / 4C / 4D, 0xFF after an out effect */
 
+static void weather_set(int n);
+static int weather_next;
 static void scene_load(int op, int n) {               /* BD/BE/BF/C0 load part */
+    weather_set(weather_next); weather_next = 0;          /* 0x412D37 */
     if (op == 0xBD || op == 0xBE) shown_bg = n; else if (op == 0xBF) shown_v = n; else shown_h = n;
     if (op == 0xBD) h_bg(n);
     else if (op == 0xBE) h_cg('V', n);
@@ -952,6 +970,133 @@ static int time_set(int n) {
     return ms;
 }
 
+/* ---------------- weather (0x415F70 set, 0x4165D0 draw, 0x4166A0 rain, 0x416990 petals) ----------------
+ * Drawn on the front buffer over everything but the text, moved every 80 ms.
+ * 1-3 rain (60 streaks of 32 x 64 px; 2 starts from above, 3 stops falling in),
+ * 4-6 petals (30), 7-9 petals (10; 5/8 start above, 6/9 stop). The petal
+ * pictures are bytes in LVNS3.EXE (0x427AC0: 8 x 16x16, 0x4282C0: 8 x 8x8),
+ * read from the EXE on the disc or in the folder. Weather ends at the next
+ * scene change unless one is queued with F7 / 4B. */
+static int weather, weather_on = 1;      /* 0x434D30, 0x434E29, 0x43CA30 */
+static int wx[60], wy[60], wframe;
+static uint32_t wtick;
+static uint8_t petal16[8][256], petal8[8][64];
+static int have_petals;
+static uint32_t wpal[8];
+static uint32_t wrand = 1;
+static int wrnd(void) { wrand = wrand * 1103515245u + 12345u; return (wrand >> 16) & 0xFF; }
+
+static void load_exe_bits(const char *dir) {
+    size_t len = 0;
+    uint8_t *d = NULL;
+    char path[1024];
+    static const char *names[] = {"LVNS3.EXE", "LVNS3.org", "LVNS3.EX"};
+    for (int i = 0; i < 3 && !d; i++) {
+        snprintf(path, sizeof path, "%s/%s", dir, names[i]);
+        FILE *f = fopen(path, "rb");
+        if (!f) continue;
+        d = malloc(206336); len = fread(d, 1, 206336, f); fclose(f);
+        if (len != 206336) { free(d); d = NULL; }
+    }
+    if (!d && use_disc) d = disc_read_file(&disc, "LVNS3.EX", &len);
+    if (d && len == 206336) {                          /* the 1997 EXE: .data raw 0x23000 = VA 0x425000 */
+        memcpy(petal16, d + 0x25AC0, sizeof petal16);
+        memcpy(petal8, d + 0x262C0, sizeof petal8);
+        have_petals = 1;
+    }
+    free(d);
+}
+
+static void weather_set(int n) {                       /* 0x415F70 */
+    if (!weather_on || n == weather) return;
+    if (n == 0 || n == 0xFF) { if (n == 0 || (weather != 3 && weather != 6)) weather = 0; return; }
+    static const uint8_t RAIN_DAY[8][3] = {{255,255,255},{239,247,255},{223,239,255},{207,231,255},{191,223,255},{175,215,255},{159,207,255},{143,199,255}};
+    static const uint8_t RAIN_NIGHT[8][3] = {{159,159,159},{149,154,159},{139,149,159},{129,144,159},{119,139,159},{109,134,159},{99,129,159},{89,124,159}};
+    static const uint8_t PETAL[8][3] = {{228,152,178},{231,154,190},{235,166,200},{239,179,211},{243,192,222},{247,205,233},{251,218,244},{255,231,255}};
+    if (n >= 1 && n <= 3) {
+        const uint8_t (*p)[3] = shown_bg != 0xFF && shown_bg / 50 >= 2 ? RAIN_NIGHT : RAIN_DAY;
+        for (int i = 0; i < 8; i++) wpal[i] = rgb(p[i][0], p[i][1], p[i][2]);
+        if (n != 3) {
+            for (int i = 0; i < 60; i++) {
+                wx[i] = wrnd() * 352 / 256 + (i & 1) * 320 - 32;
+                wy[i] = n == 2 ? -496 * i : 16 * i;
+            }
+            if (n == 2) n = 1;
+            wframe = 0;
+        }
+    } else if (n >= 4 && n <= 9) {
+        for (int i = 0; i < 8; i++) wpal[i] = rgb(PETAL[i][0], PETAL[i][1], PETAL[i][2]);
+        if (n != 6 && n != 9) {
+            for (int i = 0; i < 30; i++) {
+                wx[i] = wrnd() * 352 / 256 + ((i & 4) == 0) * 320 - 32;
+                if (n == 4) wy[i] = 16 * i; else if (n == 5 || n == 8) wy[i] = -40 * i; else wy[i] = 48 * i;
+            }
+            if (n == 5) n = 4;
+            if (n == 8) n = 7;
+            wframe = 0;
+        }
+    } else return;
+    weather = n;
+    wtick = now_ms;
+}
+
+static void weather_step(void) {                       /* every 80 ms */
+    if (weather >= 1 && weather <= 3) {
+        for (int i = 0; i < 60; i++) {
+            wx[i] += 32; wy[i] += 64;
+            if (wx[i] >= 672) wx[i] -= 704;
+            if (weather != 3 && wy[i] >= 544) wy[i] -= 608;
+        }
+    } else if (weather >= 4) {
+        int n = weather >= 7 ? 10 : 30, c = wframe;
+        static const int DX[4] = {16, 6, 12, 4}, DY[4] = {8, 3, 6, 2}, PH[4] = {0, 90, 45, 135}, KX[4] = {20, 8, 15, 5}, KY[4] = {4, 2, 3, 1};
+        for (int j = 0; j < n; j++) {
+            int g = j & 3;
+            if ((j / 4) & 3) { wx[j] += DX[g]; wy[j] += DY[g]; }
+            else {
+                int ang = ((c + (j / 16) * 10) * 4 + PH[g]) % 180;
+                int sv = (int)(sin(3.14159265358979 * ang / 180.0) * 32768);
+                wx[j] += sv * KX[g] >> 15; wy[j] += (sv * KY[g] >> 15) + KY[g];
+            }
+            if (weather != 6 && weather != 9) {
+                if (wx[j] >= 656) wx[j] -= 672;
+                if (wy[j] >= 496) wy[j] -= 512;
+            }
+        }
+    }
+    wframe++;
+}
+
+/* draws onto the composed picture (fb space): not over text */
+static void weather_draw(uint32_t *out, const uint32_t *textlayer) {
+    if (!weather) return;
+    while ((int32_t)(now_ms - wtick) >= 80) { wtick += 80; weather_step(); }
+    if (weather <= 3) {
+        for (int i = 0; i < 60; i++)
+            for (int k = 0; k < 32; k++) {
+                uint32_t c = wpal[(31 - k) >> 2];       /* m = 32 - k: colour 220 + (m-1)/4 */
+                for (int h = 0; h < 2; h++) {
+                    int x = wx[i] + k, y = wy[i] + 2 * k + h;
+                    if (x < 0 || y < 0 || x >= W || y >= H || textlayer[y * W + x]) continue;
+                    out[y * W + x] = disp_color(c);
+                }
+            }
+        return;
+    }
+    if (!have_petals) return;
+    int n = weather >= 7 ? 10 : 30;
+    for (int i = 0; i < n; i++) {
+        int f = (wframe / 2 + i) & 7, sz = (i & 1) ? 8 : 16;
+        const uint8_t *spr = (i & 1) ? petal8[f] : petal16[f];
+        for (int y = 0; y < sz; y++)
+            for (int x = 0; x < sz; x++) {
+                int v = spr[y * sz + x], px = wx[i] + x, py = wy[i] + y;
+                if (!v || px < 0 || py < 0 || px >= W || py >= H || textlayer[py * W + px]) continue;
+                out[py * W + px] = disp_color(wpal[(v - 1) & 7]);
+            }
+    }
+}
+
 /* ---- 0x408A20: a zoom that swells and returns along a sine over 1.2 s (n = 0, from
  * the centre) or 2 s (n = 1..5, anchored top-left, top-right, top, bottom, centre
  * at half strength), with sound effect 24 or 40. */
@@ -1042,6 +1187,8 @@ static int cmd(void *ctx, int op, const uint8_t *a) {
     case 0xA1: audio_se_unload(); se_cur = 0xFF; return 0;
     case 0xBC: case 0x92: return quake(a[0]);         /* 0x408280 */
     case 0x32: case 0xF5: return date_set(a[0]);
+    case 0xCF: case 0x4A: weather_set(a[0]); return 0;   /* 0x415F70 */
+    case 0xF7: case 0x4B: weather_next = a[0]; return 0;
     case 0x46: filter = a[0]; compose(); apply_filter(screen, a[0]); return 0;   /* filter, shown at once */
     case 0x47: filter_next = a[0]; return 0;
     case 0x48: filter = a[0]; compose(); return 0;
@@ -1279,8 +1426,6 @@ static void fatal(const char *msg) {
     exit(1);
 }
 
-static Disc disc;
-static int use_disc;
 
 static int ends_with_ci(const char *s, const char *suf) {
     size_t a = strlen(s), b = strlen(suf);
@@ -1353,6 +1498,7 @@ static void open_data(const char *dir) {
         if (pak_open(&scnpak, path) != 0) { snprintf(err, sizeof err, "Cannot open %s", path); fatal(err); }
     }
     load_names(dir);
+    load_exe_bits(dir);
     size_t flen;
     font = pak_read_name(&dat, "KNJ_ALL.KNJ", &flen);
     if (!font) fatal("KNJ_ALL.KNJ not found in LVNS3DAT.PAK");
