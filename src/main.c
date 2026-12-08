@@ -176,7 +176,7 @@ static void present(void) {
         fb[i] = rgb(out[0], out[1], out[2]);
     }
     present_p = p;
-    weather_draw(fb, textl);
+    if (!scroll_on) weather_draw(fb, textl);     /* 0x407BE0 repaints the whole front each step */
 }
 
 /* ---------------- images ---------------- */
